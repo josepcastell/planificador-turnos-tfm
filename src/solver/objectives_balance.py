@@ -75,7 +75,22 @@ def _share_bands(total, capacity, limit=None):
     activitat de més (amb dos i una activitat al dia, 13 contra 9 al mes);
     l'equitat del tram 3 no ho podia desfer perquè té menys prioritat.
     Amb la franja, qui fa la de més ho decideixen la roda i l'equitat."""
+    return {p: _band(s) for p, s in _exact_shares(total, capacity, limit).items()}
+
+
+def _band(share):
+    """Franja entera (mínim, màxim) d'una part exacta."""
     import math
+    return (math.floor(share + 1e-9), math.ceil(share - 1e-9))
+
+
+def _exact_shares(total, capacity, limit=None):
+    """Part EXACTA (fraccionària) de cadascú: `total` repartit en proporció
+    a `capacity`, sense que ningú passi del seu `limit` (la seva part passa
+    als altres; el que no hi cap no va a ningú). Només hi surten els que
+    poden fer alguna cosa. Les quotes acumulades entre mesos sumen aquestes
+    parts i les arrodoneixen al final: si s'arrodonia cada mes, el residu
+    anava sempre al mateix i l'error creixia mes rere mes."""
     lim = limit if limit is not None else {}
     free = {
         p for p in capacity
@@ -97,8 +112,22 @@ def _share_bands(total, capacity, limit=None):
             share[p] = float(lim[p])
             remaining -= lim[p]
         free -= full
+    return share
+
+
+def _cumulative_exact(total_acum, actius, capacity_pct, prior_targets, month_exact):
+    """Part exacta ACUMULADA: la suma de les parts exactes dels mesos
+    anteriors (`prior_targets`, cadascuna amb la capacitat del seu mes:
+    qui va fer vacances no les recupera) més la d'aquest mes. Sense
+    `prior_targets` (crides antigues), l'acumulat repartit amb la
+    capacitat del mes actual."""
+    if prior_targets is None:
+        return _exact_shares(
+            total_acum, {p: capacity_pct.get(p, 100) for p in actius},
+        )
     return {
-        p: (math.floor(s + 1e-9), math.ceil(s - 1e-9)) for p, s in share.items()
+        p: float(prior_targets.get(p, 0) or 0) + float(month_exact.get(p, 0.0))
+        for p in actius
     }
 
 
@@ -195,25 +224,22 @@ def _add_count_balance(model, x, active_professionals, professionals, slot_keys,
         presential_counts[p] = var
 
     actius = list(active_professionals)
-    if limit_by_prof is None:
-        target_p = _apportion_by_capacity(target_base, actius, average_capacity_pct)
-    else:
-        # Ningú rep una part que no pot fer (p. ex. qui té una màquina fixa
-        # no presencial cada matí): la passa als altres. Si no, la seva
-        # desviació impossible fixava el màxim i al solver li era igual com
-        # repartia els presencials entre la resta.
-        target_p = _apportion_capped(
-            target_base,
-            {p: average_capacity_pct.get(p, 100) for p in actius},
-            limit_by_prof,
-        )
+    # Part EXACTA de cadascú, i la desviació es mesura fora de la franja
+    # (mínim, màxim): amb una quota entera el residu de l'arrodoniment
+    # anava sempre als mateixos. Ningú rep una part que no pot fer (p. ex.
+    # qui té una màquina fixa no presencial cada matí): la passa als altres.
+    target_p = _exact_shares(
+        len(groups),
+        {p: average_capacity_pct.get(p, 100) for p in actius},
+        limit_by_prof,
+    )
 
     devs = {}
     for p in actius:
-        tp = target_p.get(p, 0)
+        lo, hi = _band(target_p.get(p, 0.0))
         d = model.NewIntVar(0, max_p, f"{name_prefix}_dev_{p}")
-        model.Add(d >= presential_counts[p] - tp)
-        model.Add(d >= tp - presential_counts[p])
+        model.Add(d >= presential_counts[p] - hi)
+        model.Add(d >= lo - presential_counts[p])
         devs[p] = d
 
     l1 = model.NewIntVar(0, max_p * max(1, len(actius)), f"{name_prefix}_dev_l1")
@@ -247,11 +273,11 @@ def _add_count_balance(model, x, active_professionals, professionals, slot_keys,
         # teòric de flips): amb el target inflat, tots els acumulats queden
         # per sota i el terme L1 perd el gradient (qualsevol repartiment
         # costa gairebé igual).
-        total_acum = sum_prior + target_base
-        cum_target_by_p = _cumulative_targets(
+        total_acum = sum_prior + len(groups)
+        cum_target_by_p = _cumulative_exact(
             total_acum, actius, average_capacity_pct, prior_targets, target_p,
         )
-        ub_acum = max(1, total_acum + 1, sum(cum_target_by_p.values()) + 1)
+        ub_acum = int(max(1, total_acum + 1, sum(cum_target_by_p.values()) + 2))
         cumulative = {}
         for p in actius:
             pr = int(prior.get(p, 0) or 0)
@@ -260,10 +286,10 @@ def _add_count_balance(model, x, active_professionals, professionals, slot_keys,
             cumulative[p] = c
         cum_devs = {}
         for p in actius:
-            tp = cum_target_by_p.get(p, 0)
+            lo, hi = _band(cum_target_by_p.get(p, 0.0))
             d = model.NewIntVar(0, ub_acum, f"cum_{name_prefix}_dev_{p}")
-            model.Add(d >= cumulative[p] - tp)
-            model.Add(d >= tp - cumulative[p])
+            model.Add(d >= cumulative[p] - hi)
+            model.Add(d >= lo - cumulative[p])
             cum_devs[p] = d
         cum_l1 = model.NewIntVar(0, ub_acum * max(1, len(actius)), f"cum_{name_prefix}_dev_l1")
         model.Add(cum_l1 == (sum(cum_devs.values()) if cum_devs else 0))
@@ -333,20 +359,22 @@ def _add_presentiality_balance(model, x, active_professionals, professionals, sl
 def _add_ordinary_machine_balance(model, x, active_professionals, professionals, slot_keys,
                                average_capacity_pct, review_slots, slot_links=None,
                                prior_total_counts=None, peonada_vars=None,
-                               peonada_target_per_prof=None, prior_total_targets=None):
-    """Equilibri de MÀQUINES ORDINÀRIES per facultatiu actiu, col·lapsant
-    parells vinculats com fa la UI. Inclou PRES + NO_PRES ORDINÀRIA;
-    EXCLOU peonades (extraordinàries, decidides pel solver via
-    `peonada_vars`), revisions i guàrdies. Comodí (fallback) ha d'estar
-    exclòs dels `active_professionals` per absorbir l'excedent. Target
-    individual proporcional a la jornada, L1+L∞ mensual + acumulat — igual
-    que `_add_presentiality_balance`.
+                               peonada_target_per_prof=None, prior_total_targets=None,
+                               limit_by_prof=None, prior_peonada_counts=None):
+    """Equitat del TOTAL de feina per facultatiu actiu (PRES + NO_PRES,
+    peonades incloses), col·lapsant parells vinculats com fa la UI. EXCLOU
+    revisions i guàrdies. El comodí (fallback) ha d'estar exclòs dels
+    `active_professionals`. L1+L∞ mensual + acumulat sobre la desviació
+    fora de la franja de la part justa (vegeu el cos).
 
     `peonada_vars` (opcional): dict {(p, sk): BoolVar} amb les peonades
-    decidides pel solver (vegeu `_add_peonada_monthly_cap`). Si es passa,
-    les peonades NO entren al comptador d'ordinàries: el comptador real
-    és (total_machines − peonades_marcades). Així el balanç compara
-    NORMAL contra NORMAL, sense que les peonades distorsionin l'spread."""
+    decidides pel solver (vegeu `_add_peonada_monthly_cap`): compten com a
+    feina feta (dèficit) però no com a excés. `prior_total_counts` són els
+    totals dels mesos anteriors (peonades incloses) i `prior_peonada_counts`
+    les seves peonades. `peonada_target_per_prof` es conserva per
+    compatibilitat i ja no s'usa.
+
+    Retorna (l1, linf, cum_l1, cum_linf, total_per_p, part_exacta_per_p)."""
     slot_links = slot_links or []
     review = _norm_set(review_slots)
     peonada_vars = peonada_vars or {}
@@ -398,7 +426,10 @@ def _add_ordinary_machine_balance(model, x, active_professionals, professionals,
         peonadas_by_prof.setdefault(p_pn, []).append(pn_var)
 
     max_p = max(1, len(groups))
-    machine_counts = {}
+    # Comptador TOTAL (feina feta, peonades incloses) i ORDINÀRIES (sense
+    # les peonades del facultatiu).
+    total_counts = {}
+    ordinary = {}
     for p in professionals:
         terms = []
         for gidx, (gkey, gkeys) in enumerate(groups.items()):
@@ -409,50 +440,48 @@ def _add_ordinary_machine_balance(model, x, active_professionals, professionals,
                 g_var = model.NewBoolVar(f"tot_group_{p}_{gidx}")
                 model.AddMaxEquality(g_var, xs)
                 terms.append(g_var)
-        # Comptador ORDINÀRIES = total grups assignats − peonades del facultatiu.
-        # Així el balanç compara nomes les NORMAL: les peonades, que son
-        # EXTRA, no distorsionen l'spread (un facultatiu amb 4 normals + 3
-        # peonades = 4 ordinaries, no 7).
-        total_groups = sum(terms) if terms else 0
+        total = model.NewIntVar(0, max_p, f"tot_count_{p}")
+        model.Add(total == (sum(terms) if terms else 0))
+        total_counts[p] = total
         peonadas_p = peonadas_by_prof.get(p, [])
-        var = model.NewIntVar(0, max_p, f"tot_count_{p}")
-        if peonadas_p:
-            model.Add(var == total_groups - sum(peonadas_p))
-        else:
-            model.Add(var == total_groups)
-        machine_counts[p] = var
+        ordinary[p] = total - sum(peonadas_p) if peonadas_p else total
 
     actius = list(active_professionals)
-    # AJUST DEL TARGET: si restem peonades del comptador (machine_counts),
-    # també hem de restar-les del target perquè els dos costats de la
-    # comparació siguin coherents. Si no, sum(target) > sum(count_real)
-    # i tots els facultatius surten amb deviation > 0 encara que estiguin
-    # perfectament equilibrats.
-    peonada_target_per_prof = peonada_target_per_prof or {}
-    total_expected_peonadas = sum(
-        max(0, int(peonada_target_per_prof.get(p, 0))) for p in actius
-    )
-    target_max_p = max(1, max_p - total_expected_peonadas)
-    target_p = _apportion_by_capacity(
-        target_max_p if max_p > 0 else 0, actius, average_capacity_pct
+    # Part EXACTA de cadascú (proporcional a la jornada, sense passar del
+    # que pot fer: `limit_by_prof`) i franja (mínim, màxim) al voltant.
+    #   · DÈFICIT: el TOTAL (peonades incloses) per sota del mínim. Abans
+    #     quedar curt no costava res i, com que les peonades eren
+    #     gratuïtes, la feina de més anava als companys com a peonades
+    #     mentre el mateix facultatiu (el primer de la llista, o el de
+    #     jornada reduïda) quedava mes rere mes per sota de la seva part.
+    #   · EXCÉS: les ORDINÀRIES per sobre del màxim. La feina de més que
+    #     algú ha de fer perquè els altres no poden es marca com a peonada
+    #     (cost propi, petit, al mateix tram) en lloc de pagar l'excés; per
+    #     això el sobrant el fan primer els habituals (fins al sostre de
+    #     peonades) i només després el comodí.
+    target_p = _exact_shares(
+        len(groups),
+        {p: average_capacity_pct.get(p, 100) for p in actius},
+        limit_by_prof,
     )
 
-    # UNILATERAL (només EXCÉS): penalitzem només machine_counts > target.
-    # L'excés d'ordinàries per sobre de la quota justa (proporcional a la
-    # jornada) s'ha de convertir en PEONADA (que resta de machine_counts),
-    # igualant les ordinàries CAP AVALL. Estar PER SOTA de la quota NO es
-    # penalitza: un facultatiu amb poca capacitat (p.ex. només divendres)
-    # no es pot apujar, i no volem forçar-li peonades.
+    def _dev(name, total_expr, ord_expr, lo, hi, ub):
+        short = model.NewIntVar(0, ub, f"{name}_short")
+        model.Add(short >= lo - total_expr)
+        over = model.NewIntVar(0, ub, f"{name}_over")
+        model.Add(over >= ord_expr - hi)
+        both = model.NewIntVar(0, 2 * ub, f"{name}_dev")
+        model.Add(both == short + over)
+        return both
+
     devs = {}
     for p in actius:
-        tp = target_p.get(p, 0)
-        d = model.NewIntVar(0, max_p, f"tot_dev_{p}")
-        model.Add(d >= machine_counts[p] - tp)
-        devs[p] = d
+        lo, hi = _band(target_p.get(p, 0.0))
+        devs[p] = _dev(f"tot_{p}", total_counts[p], ordinary[p], lo, hi, max_p)
 
-    l1 = model.NewIntVar(0, max_p * max(1, len(actius)), "tot_dev_l1")
+    l1 = model.NewIntVar(0, 2 * max_p * max(1, len(actius)), "tot_dev_l1")
     model.Add(l1 == (sum(devs.values()) if devs else 0))
-    linf = model.NewIntVar(0, max_p, "tot_dev_linf")
+    linf = model.NewIntVar(0, 2 * max_p, "tot_dev_linf")
     if devs:
         for d in devs.values():
             model.Add(linf >= d)
@@ -460,36 +489,35 @@ def _add_ordinary_machine_balance(model, x, active_professionals, professionals,
         model.Add(linf == 0)
 
     prior = prior_total_counts or {}
+    prior_pn = prior_peonada_counts or {}
     cum_l1 = model.NewIntVar(0, 1, "cum_tot_dev_l1")
     cum_linf = model.NewIntVar(0, 1, "cum_tot_dev_linf")
     if actius and prior:
         sum_prior = sum(int(prior.get(p, 0) or 0) for p in actius)
-        total_acum = sum_prior + max_p
-        cum_target = _cumulative_targets(
+        total_acum = sum_prior + len(groups)
+        cum_target = _cumulative_exact(
             total_acum, actius, average_capacity_pct, prior_total_targets, target_p,
         )
-        ub_acum = max(1, total_acum + 1, sum(cum_target.values()) + 1)
-        cumulative = {p: model.NewIntVar(0, ub_acum, f"cum_tot_{p}") for p in actius}
-        for p in actius:
-            model.Add(cumulative[p] == int(prior.get(p, 0) or 0) + machine_counts[p])
-        # UNILATERAL (mateix criteri que el mensual): només l'excés acumulat
-        # per sobre de la quota justa es penalitza i es converteix en peonada.
+        ub_acum = int(max(1, total_acum + 1, sum(cum_target.values()) + 2))
         cum_devs = {}
         for p in actius:
-            tp = cum_target.get(p, 0)
-            d = model.NewIntVar(0, ub_acum, f"cum_tot_dev_{p}")
-            model.Add(d >= cumulative[p] - tp)
-            cum_devs[p] = d
-        cum_l1 = model.NewIntVar(0, ub_acum * max(1, len(actius)), "cum_tot_dev_l1")
+            lo, hi = _band(cum_target.get(p, 0.0))
+            pr = int(prior.get(p, 0) or 0)
+            pr_ord = pr - int(prior_pn.get(p, 0) or 0)
+            cum_devs[p] = _dev(
+                f"cum_tot_{p}", pr + total_counts[p], pr_ord + ordinary[p],
+                lo, hi, ub_acum,
+            )
+        cum_l1 = model.NewIntVar(0, 2 * ub_acum * max(1, len(actius)), "cum_tot_dev_l1")
         model.Add(cum_l1 == (sum(cum_devs.values()) if cum_devs else 0))
-        cum_linf = model.NewIntVar(0, ub_acum, "cum_tot_dev_linf")
+        cum_linf = model.NewIntVar(0, 2 * ub_acum, "cum_tot_dev_linf")
         for d in cum_devs.values():
             model.Add(cum_linf >= d)
     else:
         model.Add(cum_l1 == 0)
         model.Add(cum_linf == 0)
 
-    return l1, linf, cum_l1, cum_linf, machine_counts, target_p
+    return l1, linf, cum_l1, cum_linf, total_counts, target_p
 
 
 def _add_tc_rm_balance(model, x, active_professionals, real_professionals, slot_keys,
@@ -548,10 +576,17 @@ def _add_tc_rm_balance(model, x, active_professionals, real_professionals, slot_
 
 
 def _add_review_balance(model, x, active_professionals, professionals, slot_rows, slot_keys,
-                        review_slots=None):
-    """Equitat de revisions SOFT: minimitza l'spread (max−min) de cada
-    TIPUS de revisió PER SEPARAT (p.ex. REVISIO_RM pel seu compte i REVISIO_TC pel
-    seu) i en suma els resultats.
+                        review_slots=None, capacity_pct=None, can_do=None,
+                        prior_counts=None, prior_targets=None):
+    """Equitat de revisions SOFT, per a cada TIPUS de revisió PER SEPARAT
+    (p.ex. REVISIO_RM pel seu compte i REVISIO_TC pel seu), sumant-ne els
+    resultats. Amb `capacity_pct`: desviació fora de la franja de la part
+    justa (proporcional a la jornada i als dies que cadascú hi és i la pot
+    fer, `can_do`), del mes i acumulada amb els mesos anteriors de la tanda
+    (`prior_counts`/`prior_targets`, claus (facultatiu, tipus)). Abans
+    s'igualava el nombre absolut (max−min): qui tenia jornada reduïda o
+    tornava de vacances n'havia de fer tantes com els altres. Sense
+    `capacity_pct` (crides antigues), l'spread max−min.
 
     Important: és un balanç NOMÉS entre revisions del MATEIX tipus. NO té
     cap relació amb les màquines ordinàries ni amb el balanç TC/RM de
@@ -564,9 +599,10 @@ def _add_review_balance(model, x, active_professionals, professionals, slot_rows
     neutralitzaria el repartiment de les altres (REVISIO_RM acabaria
     concentrat en un facultatiu).
 
-    Retorna (spread_total, review_counts_per_prof, max_total, min_total);
-    els tres últims són sobre el comptador TOTAL de revisions (per a
-    l'informe del log/mètriques)."""
+    Retorna (spread_total, review_counts_per_prof, max_total, min_total,
+    parts_exactes): els tres del mig són sobre el comptador TOTAL de
+    revisions (per a l'informe del log/mètriques); `parts_exactes` és
+    {(facultatiu, tipus): part exacta del mes} per a l'acumulat."""
     review_set = _norm_set(review_slots)
     review_keys = [
         _make_slot_key(r) for r in slot_rows
@@ -589,27 +625,64 @@ def _add_review_balance(model, x, active_professionals, professionals, slot_rows
     for sk in review_keys:
         keys_by_type.setdefault(str(sk[2]).strip().upper(), []).append(sk)
 
-    # Spread (max−min) INDEPENDENT per tipus de revisió; el total és la suma.
+    # Desviació INDEPENDENT per tipus de revisió; el total és la suma.
+    allowed = getattr(can_do, "allowed", None) or can_do
+    prior_c = prior_counts or {}
+    prior_t = prior_targets or {}
+    shares_out: dict = {}
     type_spreads = []
+    spread_ub = 0
     for rtype, rkeys in keys_by_type.items():
         rmax = max(1, len(rkeys))
         safe = rtype.replace(" ", "_")
-        rcounts = []
+        rcounts = {}
         for p in actius:
             rc = model.NewIntVar(0, rmax, f"review_{safe}_{p}")
             model.Add(rc == sum(x[p, sk] for sk in rkeys))
-            rcounts.append(rc)
+            rcounts[p] = rc
         if not rcounts:
             continue
-        rmax_v = model.NewIntVar(0, rmax, f"max_review_{safe}")
-        rmin_v = model.NewIntVar(0, rmax, f"min_review_{safe}")
-        rspread = model.NewIntVar(0, rmax, f"spread_review_{safe}")
-        model.AddMaxEquality(rmax_v, rcounts)
-        model.AddMinEquality(rmin_v, rcounts)
-        model.Add(rspread == rmax_v - rmin_v)
-        type_spreads.append(rspread)
+        if capacity_pct is None:
+            rmax_v = model.NewIntVar(0, rmax, f"max_review_{safe}")
+            rmin_v = model.NewIntVar(0, rmax, f"min_review_{safe}")
+            rspread = model.NewIntVar(0, rmax, f"spread_review_{safe}")
+            model.AddMaxEquality(rmax_v, list(rcounts.values()))
+            model.AddMinEquality(rmin_v, list(rcounts.values()))
+            model.Add(rspread == rmax_v - rmin_v)
+            type_spreads.append(rspread)
+            spread_ub += rmax
+            continue
+        limits = {
+            p: sum(1 for sk in rkeys if allowed is None or allowed(p, sk))
+            for p in actius
+        }
+        exact = _exact_shares(
+            len(rkeys), {p: capacity_pct.get(p, 100) for p in actius}, limits,
+        )
+        cum_ub = rmax + sum(
+            int(prior_c.get((str(p).strip().upper(), rtype), 0) or 0) for p in actius
+        ) + 2
+        for p in actius:
+            shares_out[(p, rtype)] = exact.get(p, 0.0)
+            lo, hi = _band(exact.get(p, 0.0))
+            d = model.NewIntVar(0, rmax, f"review_dev_{safe}_{p}")
+            model.Add(d >= rcounts[p] - hi)
+            model.Add(d >= lo - rcounts[p])
+            type_spreads.append(d)
+            spread_ub += rmax
+            if prior_c or prior_t:
+                pu = str(p).strip().upper()
+                pr = int(prior_c.get((pu, rtype), 0) or 0)
+                clo, chi = _band(
+                    float(prior_t.get((pu, rtype), 0) or 0) + exact.get(p, 0.0)
+                )
+                cd = model.NewIntVar(0, cum_ub, f"review_cum_dev_{safe}_{p}")
+                model.Add(cd >= pr + rcounts[p] - chi)
+                model.Add(cd >= clo - pr - rcounts[p])
+                type_spreads.append(cd)
+                spread_ub += cum_ub
 
-    spread = model.NewIntVar(0, max_r, "spread_review_rm")
+    spread = model.NewIntVar(0, max(1, spread_ub), "spread_review_rm")
     model.Add(spread == (sum(type_spreads) if type_spreads else 0))
 
     # max/min sobre el comptador TOTAL de revisions (per a l'informe).
@@ -621,4 +694,4 @@ def _add_review_balance(model, x, active_professionals, professionals, slot_rows
     else:
         model.Add(max_v == 0)
         model.Add(min_v == 0)
-    return spread, review_counts, max_v, min_v
+    return spread, review_counts, max_v, min_v, shares_out

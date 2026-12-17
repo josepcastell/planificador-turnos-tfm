@@ -118,11 +118,6 @@ def test_np_only_comodi_does_not_hide_presential_deficit():
     assert "TLD" not in report
 
 
-class _SolverStub:
-    def SufficientAssumptionsForInfeasibility(self):
-        return [0, 1]
-
-
 def test_deficits_give_the_reason_per_day():
     # És el motiu que acompanya cada activitat SENSE COBRIR a l'avís.
     deficits = _availability_deficits(
@@ -138,11 +133,12 @@ def test_deficits_give_the_reason_per_day():
 def test_infeasible_message_names_only_hard_constraints():
     # La manca de gent ja no fa el model infactible (queda SENSE COBRIR):
     # si ho és, és per una dura fràgil.
-    names = {0: "H5 (acoblament de parells vinculats)",
-             1: "H7 (continuïtat de revisió en festius)"}
-    msg = _infeasibility_message(_SolverStub(), names)
+    msg = _infeasibility_message(["H5 (acoblament de parells vinculats)",
+                                  "H7 (continuïtat de revisió en festius)"])
     assert msg.startswith("Model infactible")
     assert "H5" in msg and "H7" in msg
+    # Sense cap dura fràgil implicada: un límit dur (p. ex. peonades).
+    assert "límit dur" in _infeasibility_message([])
 
 
 def test_ui_shows_whole_diagnosis_instead_of_traceback_tail():
@@ -158,3 +154,31 @@ def test_ui_shows_whole_diagnosis_instead_of_traceback_tail():
     assert block.startswith("Model infactible")
     assert "dia 0" in block and "dia 14" in block and block.endswith("...")
     assert infeasibility_block("Traceback (most recent call last):\nKeyError: 'x'") == ""
+
+
+def test_fragile_rules_are_checked_before_the_tiers_without_assumptions():
+    # Amb «assumptions» CP-SAT cerca amb un sol fil i els trams no arribaven
+    # a l'òptim: ara les dures fràgils es comproven abans i queden fixades.
+    from ortools.sat.python import cp_model
+    from src.solver.core import _check_fragile_hard
+
+    def _model(conflict):
+        m = cp_model.CpModel()
+        x = m.NewIntVar(0, 10, "x")
+        h5, h7 = m.NewBoolVar("h5"), m.NewBoolVar("h7")
+        m.Add(x >= 5).OnlyEnforceIf(h5)
+        m.Add(x <= (3 if conflict else 8)).OnlyEnforceIf(h7)
+        return m, x, {h5: "H5", h7: "H7"}
+
+    solver = cp_model.CpSolver()
+    m, x, fragile = _model(conflict=True)
+    culprits, _maybe, status = _check_fragile_hard(m, solver, fragile, 10, lambda _m: None)
+    assert status == cp_model.INFEASIBLE and len(culprits) == 1
+
+    m, x, fragile = _model(conflict=False)
+    culprits, _maybe, status = _check_fragile_hard(m, solver, fragile, 10, lambda _m: None)
+    assert culprits == [] and status == cp_model.OPTIMAL
+    m.Minimize(x)
+    assert solver.Solve(m) == cp_model.OPTIMAL and solver.Value(x) == 5  # H5 fixada
+    m.Maximize(x)
+    assert solver.Solve(m) == cp_model.OPTIMAL and solver.Value(x) == 8  # H7 fixada

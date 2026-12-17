@@ -64,12 +64,13 @@ class TestCoverCells:
 
     def test_capacity_proportional_choice(self, paths):
         absences, guards, professionals = paths
-        # P2 amb 1 casella però jornada reduïda al 50% (càrrega 2.0);
-        # P3 amb 1 casella a jornada plena (càrrega 1.0) → tria P3.
-        pd.DataFrame([{
-            "professional_id": "P2", "start_day": "2026-01-01",
-            "end_day": "2026-12-31", "reduction_pct": 50, "notes": "",
-        }]).to_csv("data/reductions/assignments.csv", index=False)
+        # P2 amb 1 casella però jornada del 40% (no treballa dimecres,
+        # dijous ni divendres: càrrega 2.5); P3 amb 1 casella a jornada
+        # plena (càrrega 1.0) → tria P3. La jornada surt dels dies no
+        # laborables, com al solver.
+        df_p = pd.read_csv(professionals, keep_default_na=False)
+        df_p.loc[df_p["professional_id"] == "P2", "non_working_weekdays"] = "WEDNESDAY;THURSDAY;FRIDAY"
+        df_p.to_csv(professionals, index=False)
         df = _sched([
             _row("2026-01-05", "MATI", "A", "P1"),
             _row("2026-01-06", "MATI", "A", "P2"),
@@ -80,6 +81,25 @@ class TestCoverCells:
             df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
         )
         assert df.at[0, "professional"] == "P3"
+
+    def test_legacy_reductions_file_is_ignored(self, paths):
+        absences, guards, professionals = paths
+        # Fitxer antic de reduccions que el solver no fa servir: no ha de
+        # canviar el substitut (abans P2 hi quedava a mitja jornada).
+        pd.DataFrame([{
+            "professional_id": "P2", "start_day": "2026-01-01",
+            "end_day": "2026-12-31", "reduction_pct": 90, "notes": "",
+        }]).to_csv("data/reductions/assignments.csv", index=False)
+        df = _sched([
+            _row("2026-01-05", "MATI", "A", "P1"),
+            _row("2026-01-06", "MATI", "A", "P3"),
+            _row("2026-01-07", "MATI", "A", "P3"),
+        ])
+        mask = (df["day"] == "2026-01-05") & (df["professional"] == "P1")
+        _cover_professional_cells(
+            df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
+        )
+        assert df.at[0, "professional"] == "P2"
 
     def test_busy_same_franja_is_excluded(self, paths):
         absences, guards, professionals = paths

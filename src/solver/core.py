@@ -186,6 +186,41 @@ def _hint_all(model, values) -> None:
         model.AddHint(model.get_int_var_from_proto_index(idx), val)
 
 
+def _check_fragile_hard(model, solver, fragile, total_budget, log):
+    """Comprova les dures «fràgils» (H5/H7) ABANS dels trams i les deixa
+    fixades. `fragile` és {literal: nom}: cada literal activa la seva dura.
+
+    Abans s'hi feien servir «assumptions» de CP-SAT perquè, si el model era
+    infactible, digués quina dura en tenia la culpa. Però amb assumptions
+    CP-SAT cerca amb UN SOL fil (ignora PAC3_SOLVER_WORKERS): els trams no
+    arribaven a l'òptim i, p. ex., una màquina fixa «tots els dies» la
+    feien altres alguns dies. Ara es minimitza quantes n'hi ha de
+    relaxades: si l'òptim és 0, es fixen i els trams cerquen en paral·lel;
+    si no, aquelles són les culpables.
+
+    Retorna (culpables, possibles, status): `culpables` no buida vol dir
+    model infactible per aquelles dures; `possibles`, les que la cerca no ha
+    pogut complir sense arribar a provar-ho (per al missatge si després el
+    tram 1 és infactible)."""
+    if not fragile:
+        return [], [], cp_model.OPTIMAL
+    model.Minimize(sum(1 - lit for lit in fragile))
+    solver.parameters.max_time_in_seconds = max(5.0, 0.05 * total_budget)
+    status = solver.Solve(model)
+    log(f"\n[Dures fràgils H5/H7]  status={solver.StatusName(status)}")
+    broken = []
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        broken = [name for lit, name in fragile.items() if not solver.Value(lit)]
+    if broken and status == cp_model.OPTIMAL:
+        log("  · no es poden complir: " + "; ".join(broken))
+        return broken, broken, cp_model.INFEASIBLE
+    if status == cp_model.INFEASIBLE:
+        return [], [], status
+    for lit in fragile:
+        model.Add(lit == 1)
+    return [], broken, status
+
+
 def _restore_solution(model, solver, values) -> int:
     """Torna a posar al solver una solució desada (valors de TOTES les
     variables del model): les fixa amb hints i resol, cosa que és immediata.
@@ -219,18 +254,16 @@ def _solve_tiers(model, solver, tier_terms, x, total_budget,
     log("SOLVER tier-by-tier breakdown")
     log("=" * 60)
     # El temps que un tram no gasta (acaba OPTIMAL abans d'hora) passa al
-    # DARRER tram, el que sol acabar FEASIBLE. Abans es perdia.
+    # SEGÜENT: l'equitat del total (tram 3) aprofita el que deixen els dos
+    # primers, i el darrer el que deixa el tram 3. Abans es perdia.
     unused = 0.0
     for i, (tier_name, terms) in enumerate(tier_terms):
         expr = sum(var * w for var, w in terms)
         model.Minimize(expr)
-        limit = max(5.0, total_budget * tier_budget_frac[i])
-        if i == n_tiers - 1:
-            limit += unused
+        limit = max(5.0, total_budget * tier_budget_frac[i]) + unused
         solver.parameters.max_time_in_seconds = limit
         status = solver.Solve(model)
-        if i < n_tiers - 1:
-            unused += max(0.0, limit - solver.WallTime())
+        unused = max(0.0, limit - solver.WallTime())
         if status == cp_model.UNKNOWN and best is not None:
             # Només amb les x de hint, CP-SAT ha de reconstruir la resta de
             # variables i pot esgotar el temps sense cap solució. Amb el hint
@@ -462,13 +495,13 @@ def _availability_problem_report(keys_by_day, professionals, unavailability_df,
     )
 
 
-def _infeasibility_message(solver, assume_names) -> str:
+def _infeasibility_message(culpables) -> str:
     """Missatge explicatiu quan el model és infactible: assenyala les
-    restriccions dures fràgils (H5/H7) implicades. La manca de facultatius
-    ja no hi arriba: aquelles activitats queden SENSE COBRIR."""
+    restriccions dures fràgils (H5/H7) implicades (`culpables`, noms). La
+    manca de facultatius ja no hi arriba: aquelles activitats queden SENSE
+    COBRIR."""
     parts = []
-    core_idx = solver.SufficientAssumptionsForInfeasibility()
-    culpables = [assume_names.get(i) for i in core_idx if i in assume_names]
+    culpables = [c for c in (culpables or []) if c]
     if culpables:
         parts.append(
             "Model infactible. Restricció(ns) dura(es) implicada(es): "
@@ -797,15 +830,16 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         model, x, slot_keys, presence_mode_by_prof,
         review_slots=review_slots,
     )
-    # Diagnòstic d'infeasibility: marquem les dures "fràgils" (poden xocar
-    # amb la indisponibilitat) amb assumption literals. Si el model resulta
-    # INFEASIBLE, CP-SAT ens dirà QUINA d'aquestes la fa infactible, en
-    # comptes d'un "INFEASIBLE" sec. El cost de reificar és menyspreable.
+    # Diagnòstic d'infeasibility: les dures "fràgils" (poden xocar amb la
+    # indisponibilitat) s'activen amb un literal cadascuna. Abans de
+    # resoldre, `_check_fragile_hard` comprova que es poden complir i les
+    # fixa; si no, diu QUINA fa el model infactible, en comptes d'un
+    # "INFEASIBLE" sec. El cost de reificar és menyspreable.
     assume_h5 = model.NewBoolVar("assume_H5_acoblament_vinculat")
     assume_h7 = model.NewBoolVar("assume_H7_continuitat_revisio")
-    _assume_names = {
-        assume_h5.Index(): "H5 (acoblament de parells vinculats)",
-        assume_h7.Index(): "H7 (continuïtat de revisió en festius)",
+    _fragile = {
+        assume_h5: "H5 (acoblament de parells vinculats)",
+        assume_h7: "H7 (continuïtat de revisió en festius)",
     }
     from src.solver.preprocessing import _build_unavailability_index
     unav_index = _build_unavailability_index(unavailability_df)
@@ -818,7 +852,6 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     )
     _add_review_continuity(model, x, professionals, keys_by_day, slot_rows, working_map,
                            review_slots, unav_index=unav_index, enforce_lit=assume_h7)
-    model.AddAssumptions([assume_h5, assume_h7])
     comite_entries = expand_comite_to_days(
         data.get("comite", pd.DataFrame()),
         unique_days,
@@ -841,6 +874,8 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         eligibility_df, presence_mode_by_prof,
         wheel_members=data.get("wheel_members"),
         fixed_preassignments=preassignments_df,
+        review_slots=review_slots,
+        unavailability_df=unavailability_df,
     )
     if _rules_mode == "presencial":
         from src.solver.objectives_targets import weekly_auto_targets
@@ -1033,15 +1068,31 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     # cap a 0.
     peonada_target_per_prof = {p: 0 for p in professionals}
     prior_total = data.get("prior_total_machine_counts") or {}
+    # Equitat del TOTAL entre TOTS els habituals (també els que només fan
+    # no presencial), amb el límit del que cadascú pot fer al mes.
     (tot_dev_l1, tot_dev_linf, cum_tot_l1, cum_tot_linf,
      _tot_counts, _tot_target) = _add_ordinary_machine_balance(
-        model, x, active_for_presential, professionals, slot_keys,
+        model, x, active_regulars, professionals, slot_keys,
         effective_capacity_pct, review_slots, slot_links=slot_links,
         prior_total_counts=prior_total,
         peonada_vars=peonada_vars,
         peonada_target_per_prof=peonada_target_per_prof,
         prior_total_targets=data.get("prior_total_machine_targets"),
+        prior_peonada_counts=data.get("prior_peonada_counts") or {},
+        limit_by_prof={
+            p: sum(
+                _day_unit_limit("total", machine_specs[d], p, _can_do)
+                for d in unique_days
+                if working_map.get(d, 1) == 1 and d in machine_specs
+                and d not in absent_days_by_prof[p]
+            )
+            for p in active_regulars
+        },
     )
+    # Cost propi de cada peonada (per sota del comodí): només se'n marquen
+    # quan algú ha de fer més que la seva part.
+    total_peonades = model.NewIntVar(0, max(1, len(peonada_vars)), "total_peonades")
+    model.Add(total_peonades == (sum(peonada_vars.values()) if peonada_vars else 0))
     (spread_tc, spread_rm, tc_counts, rm_counts, family_imbalance,
      max_tc, min_tc, max_rm, min_rm) = _add_tc_rm_balance(
         model, x, active_regulars, real_professionals, slot_keys, average_capacity_pct,
@@ -1070,9 +1121,13 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     review_balance_slots = {
         s for s in review_slots if _norm_slot_for_cfg(s) not in _fixed_slot_ids
     }
-    spread_review_rm, review_rm_counts, max_review_rm, min_review_rm = _add_review_balance(
+    (spread_review_rm, review_rm_counts, max_review_rm, min_review_rm,
+     _review_targets) = _add_review_balance(
         model, x, active_regulars, professionals, slot_rows, slot_keys,
         review_slots=review_balance_slots,
+        capacity_pct=effective_capacity_pct, can_do=_can_do,
+        prior_counts=data.get("prior_review_counts"),
+        prior_targets=data.get("prior_review_targets"),
     )
     # NOTA: la restricció DURA d'equitat de revisions (round-robin
     # determinista) s'ha eliminat. Ara l'equitat de revisions és TOVA:
@@ -1127,10 +1182,10 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     #      absorbeixen l'excedent fins al cap mensual (HARD = round(3 *
     #      jornada / 100)); si NP_total < target, peonadas = 0. L'excedent
     #      no absorbit va al comodí (TLD) via cobertura.
-    #   Tram 3 — Equitat PRES entre facultatius (spread L1/L∞, mensual i
-    #      acumulat). Amb PRES target ja complert, distribueix el marge.
-    #   Tram 4 — Equitat ordinàries (PRES + NP_ord) + secundaris
-    #      (estabilitat, mètric/màquina targets, comitè, telework, TLD).
+    #   Tram 3 — Equitat del TOTAL (feina segons la jornada, mensual i
+    #      acumulat) + estabilitat, comodí i peonades.
+    #   Tram 4 — Equitat PRES entre facultatius (dins del que deixa el
+    #      tram 3) + secundaris (comitè, teletreball, TC/RM, revisions).
     # Una suma ponderada única NO garanteix aquest ordre: el cost real és
     # pes×valor i les desviacions d'spread valen >1, així que un spread gran
     # pot superar el presencial. Per això resolem TRAM A TRAM: optimitzem el
@@ -1176,43 +1231,42 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
             # peonades) → l'excés d'NP ordinari es paga com a peonada.
             (total_weekly_np_shortfall, W["weekly_shortfall"]),
             (total_weekly_np_overage, W["weekly_overage"]),
-            # NOTA: ja NO empenyem les peonades cap a un cap fix
-            # (`peonada_shortfall` eliminat de l'objectiu). Les peonades
-            # emergeixen ARA per igualar les màquines ORDINÀRIES cap avall:
-            # l'excés per sobre de la quota justa (terme unilateral del
-            # tram 4 `ordinary_spread`) es converteix en peonada, que resta
-            # del comptador d'ordinàries. El `peonada_cap` segueix sent el
-            # màxim dur mensual per facultatiu.
+            # NOTA: les peonades no s'empenyen cap a un cap fix. Surten al
+            # tram 3 quan algú ha de fer més que la seva part (l'excés
+            # d'ordinàries es marca com a peonada, amb cost propi). El
+            # `peonada_cap` segueix sent el màxim dur mensual.
+        ]),
+        # Equitat del TOTAL abans que la de presencials: la feina es
+        # reparteix segons la jornada (regla de l'usuari). Abans anava
+        # després i, amb els presencials ja igualats, qui tenia una roda
+        # no presencial feia el doble de feina que els altres.
+        ("equitat_total", [
+            (tot_dev_l1, W["ordinary_spread_l1"]),
+            (tot_dev_linf, W["ordinary_spread_max"]),
+            (cum_tot_l1, W["ordinary_cum_spread_l1"]),
+            (cum_tot_linf, W["ordinary_cum_spread_max"]),
+            (total_stability_changes, W["stability"]),
+            # Comodí i peonades al MATEIX tram que l'equitat: la feina de
+            # més la fan primer els habituals com a peonada (més barata
+            # que el comodí, fins al sostre) i, després, el comodí.
+            (total_tld_usage, W["tld_usage"]),
+            (total_peonades, W["peonada"]),
         ]),
         ("equitat_presencials", [
             (pres_dev_l1, W["presential_spread_l1"]),
             (pres_dev_linf, W["presential_spread_max"]),
             (cum_pres_l1, W["presential_cum_spread_l1"]),
             (cum_pres_linf, W["presential_cum_spread_max"]),
-        ]),
-        ("equitat_ordinaries", [
-            (tot_dev_l1, W["ordinary_spread_l1"]),
-            (tot_dev_linf, W["ordinary_spread_max"]),
-            (cum_tot_l1, W["ordinary_cum_spread_l1"]),
-            (cum_tot_linf, W["ordinary_cum_spread_max"]),
-            (total_stability_changes, W["stability"]),
             (total_comite_pref_miss, W["comite_preferred_machine"]),
             (total_guard_morning_miss, W["guard_morning_telework"]),
-            # TLD comodí: amb el tier 2 (NP target) ja bloquejat amb
-            # peonades=0 cost, el solver minimitza ara TLD al tier 4.
-            # Pes 100k (vs 5k anterior): força incentiu fort per convertir
-            # slots TLD en regulars amb peonadas (cost 0 al tier 2 ja
-            # bloquejat), mantenint encara la flexibilitat de TLD com a
-            # vàlvula d'escapament quan el cap de peonades està exhaurit.
-            (total_tld_usage, W["tld_usage"]),
             # Equilibri TC/RM intra-facultatiu (TOU, pes baix): suma de
             # |TC−RM| per facultatiu. Desempat, no competeix amb les
             # equitats principals.
             (total_family_imbalance, W["tc_rm_balance"]),
-            # Equitat de revisions lliures (TOVA, pes baix): spread max−min.
-            # Les revisions són slots independents (no compten com a
-            # màquina), així que repartir-les surt gairebé "gratis" i només
-            # actua com a desempat sense perjudicar la resta d'objectius.
+            # Equitat de revisions lliures (TOVA, pes baix): desviació de la
+            # part justa de cada tipus (segons la jornada i els dies que hi
+            # és). Les revisions no compten com a màquina, així que
+            # repartir-les no perjudica la resta d'objectius.
             (spread_review_rm, W["review_spread"]),
         ]),
     ]
@@ -1228,19 +1282,19 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     solver.parameters.random_seed = 42
     # El temps de wall ≈ el pressupost (PAC3_SOLVER_MAX_SECONDS): CP-SAT no
     # arriba a PROVAR l'optimalitat aquí, així que no para abans de l'hora.
-    # Default 60s: el tier 4 (equitat ORD) és el feixuc i necessita marge per
-    # baixar de FEASIBLE a OPTIMAL. Per màquines lentes pujar a 90-120s; per
+    # Default 60s: el tram 3 (equitat del total) és el feixuc i necessita
+    # marge per baixar de FEASIBLE a OPTIMAL. Per màquines lentes pujar a 90-120s; per
     # màquines ràpides pots baixar a 30s. Les restriccions DURES (cap de
     # peonades, equitat de revisions, cobertura) es compleixen sempre,
     # independentment del temps de cerca.
     total_budget = float(_solver_int_env("PAC3_SOLVER_MAX_SECONDS", 60))
-    # 4 trams (PRES, NP, equitat PRES, equitat ORD). Concentrem temps a
-    # l'equitat ORD que sol acabar FEASIBLE (no OPTIMAL). El tram 1 és
-    # instantani quan no falta gent (objectiu 0), però amb dobles feines
+    # 4 trams (PRES, NP, equitat del total, equitat PRES). Concentrem temps
+    # a l'equitat del total, que sol acabar FEASIBLE (no OPTIMAL). El tram 1
+    # és instantani quan no falta gent (objectiu 0), però amb dobles feines
     # ha de buscar-ne el mínim respectant la roda: amb el 10% (6 s a 60 s)
     # s'aturava a mig camí (una doble feina i un torn de roda de més). El
-    # temps que no gasta passa al tram 4 (`_solve_tiers`).
-    tier_budget_frac = (0.25, 0.15, 0.25, 0.35)
+    # temps que un tram no gasta passa al següent (`_solve_tiers`).
+    tier_budget_frac = (0.25, 0.15, 0.35, 0.25)
     try:
         tier_slack = max(0, int(os.environ.get("PAC3_SOLVER_TIER_SLACK", "0")))
     except (TypeError, ValueError):
@@ -1299,10 +1353,14 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
                     _hinted_keys.add(_key)
                     break
 
-    status = _solve_tiers(
-        model, solver, tier_terms, x,
-        total_budget, tier_budget_frac, tier_slack, _log,
+    _culprits, _maybe_culprits, status = _check_fragile_hard(
+        model, solver, _fragile, total_budget, _log,
     )
+    if not _culprits and status != cp_model.INFEASIBLE:
+        status = _solve_tiers(
+            model, solver, tier_terms, x,
+            total_budget, tier_budget_frac, tier_slack, _log,
+        )
 
     # ── Resum per facultatiu (PRES / NORMAL / Peonades / Ordinàries / TLD) ───
     uncovered_reasons: dict = {}
@@ -1361,7 +1419,7 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         if status == cp_model.INFEASIBLE:
-            return _infeasibility_message(solver, _assume_names), [], []
+            return _infeasibility_message(_culprits or _maybe_culprits), [], []
         return "No s'ha trobat solució.", [], []
 
     text, schedule_rows, metrics_rows = _extract_solution(
@@ -1385,6 +1443,12 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     # suma per al target acumulat dels mesos següents de la tanda.
     for row in metrics_rows:
         p = row.get("professional")
-        row["presential_target"] = int(_pres_target_by_p.get(p, 0))
-        row["ordinary_target"] = int(_tot_target.get(p, 0))
+        # Parts EXACTES (no arrodonides): l'acumulat les suma i arrodoneix
+        # al final.
+        row["presential_target"] = round(float(_pres_target_by_p.get(p, 0.0)), 4)
+        row["ordinary_target"] = round(float(_tot_target.get(p, 0.0)), 4)
+        row["review_targets"] = ";".join(
+            f"{t}={round(s, 4)}" for (pp, t), s in sorted(_review_targets.items())
+            if pp == p
+        )
     return text, schedule_rows, metrics_rows

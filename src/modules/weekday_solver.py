@@ -465,13 +465,16 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
         "peonada_cap": common.get("peonada_cap", 3),
         "prior_presential_counts": prior_presential_counts or {},
         "prior_no_presential_counts": common.get("prior_no_presential_counts") or {},
-        # Acumulat d'ORDINÀRIES dels mesos anteriors de la tanda (per a
-        # l'equitat acumulada del tram 4 a core.py).
+        # Acumulat del TOTAL (peonades incloses) dels mesos anteriors de la
+        # tanda (per a l'equitat acumulada del total a core.py).
         "prior_total_machine_counts": common.get("prior_total_machine_counts") or {},
         # Quotes justes dels mesos anteriors (target acumulat sense fer
         # recuperar les absències d'aquells mesos).
         "prior_presential_targets": common.get("prior_presential_targets"),
         "prior_total_machine_targets": common.get("prior_total_machine_targets"),
+        "prior_peonada_counts": common.get("prior_peonada_counts") or {},
+        "prior_review_counts": common.get("prior_review_counts") or {},
+        "prior_review_targets": common.get("prior_review_targets"),
         # Subset 'manual' (només les introduïdes per l'usuari) per al filtre
         # del flip al solver. Les autogenerades (guards, fix-catàleg) sí que
         # poden flipar.

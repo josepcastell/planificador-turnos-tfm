@@ -21,11 +21,24 @@ METRICS_PROPOSAL_PATH = Path("outputs/metrics_weekday_proposta.csv")
 _KEY_COLS = ["day", "franja", "slot_id", "presentiality", "work_mode"]
 
 
+def _years(path: Path) -> set[str]:
+    try:
+        days = pd.read_csv(path, usecols=["day"], dtype=str)["day"]
+    except (OSError, ValueError, pd.errors.EmptyDataError):
+        return set()
+    return {str(d)[:4] for d in days.dropna()}
+
+
 def proposal_exists() -> bool:
-    return (
+    """Hi ha una proposta pendent per al calendari actual. Una proposta
+    d'un altre any (es va generar abans de canviar l'àmbit) no compta:
+    aplicar-la substituïa el calendari d'aquest any pel de l'altre."""
+    if not (
         PROPOSAL_PATH.exists() and PROPOSAL_PATH.stat().st_size > 0
         and SCHEDULE_PATH.exists() and SCHEDULE_PATH.stat().st_size > 0
-    )
+    ):
+        return False
+    return _years(PROPOSAL_PATH) == _years(SCHEDULE_PATH)
 
 
 def _norm(df: pd.DataFrame) -> pd.DataFrame:
@@ -69,7 +82,9 @@ def load_proposal_diff() -> pd.DataFrame:
 
 def apply_proposal() -> int:
     """Substitueix el calendari (i mètriques) per la proposta. Retorna el
-    nombre de canvis aplicats."""
+    nombre de canvis aplicats. Una proposta d'un altre any no s'aplica."""
+    if not proposal_exists():
+        return 0
     n = len(load_proposal_diff())
     if PROPOSAL_PATH.exists():
         os.replace(PROPOSAL_PATH, SCHEDULE_PATH)

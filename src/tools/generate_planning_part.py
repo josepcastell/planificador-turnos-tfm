@@ -238,9 +238,71 @@ def _accumulate_targets(metrics_frames, column: str) -> dict | None:
     for frame in frames:
         for p, value in zip(frame["professional"], frame[column]):
             try:
-                out[str(p)] = out.get(str(p), 0) + int(value)
+                v = float(value)
             except (TypeError, ValueError):
                 continue
+            if v == v:  # NaN fora
+                out[str(p)] = out.get(str(p), 0.0) + v
+    return out
+
+
+def _accumulate_review_targets(metrics_frames) -> dict | None:
+    """Suma per (facultatiu, tipus) les parts exactes de revisions dels mesos
+    ja generats (columna `review_targets`: «TIPUS=part;…»)."""
+    frames = [f for f in metrics_frames if "review_targets" in f.columns]
+    if not frames:
+        return None
+    out: dict = {}
+    for frame in frames:
+        for p, cell in zip(frame["professional"], frame["review_targets"]):
+            for item in str(cell if cell == cell else "").split(";"):
+                rtype, sep, value = item.partition("=")
+                if not sep:
+                    continue
+                try:
+                    key = (str(p).strip().upper(), rtype.strip().upper())
+                    out[key] = out.get(key, 0.0) + float(value)
+                except (TypeError, ValueError):
+                    continue
+    return out
+
+
+def _accumulate_review_counts(schedule_frames, review_slots) -> dict:
+    """Revisions fetes per (facultatiu, tipus) als mesos ja generats."""
+    from src.domain.constants import UNCOVERED_PROFESSIONAL
+    review_upper = {str(s).strip().upper() for s in (review_slots or set())}
+    out: dict = {}
+    for df in schedule_frames:
+        if df is None or df.empty or "slot_id" not in df.columns:
+            continue
+        prof_col = "professional" if "professional" in df.columns else "professional_id"
+        for prof, sid in zip(df[prof_col], df["slot_id"]):
+            sid = str(sid or "").strip().upper()
+            prof = str(prof or "").strip().upper()
+            if sid not in review_upper or prof in {"", "NONE", "NAN", UNCOVERED_PROFESSIONAL}:
+                continue
+            out[(prof, sid)] = out.get((prof, sid), 0) + 1
+    return out
+
+
+def _accumulate_peonades(schedule_frames, review_slots) -> dict:
+    """Peonades (work_mode PEONADA) per facultatiu als mesos ja generats."""
+    from src.domain.constants import UNCOVERED_PROFESSIONAL
+    review_upper = {str(s).strip().upper() for s in (review_slots or set())}
+    out: dict = {}
+    for df in schedule_frames:
+        if df is None or df.empty or "work_mode" not in df.columns:
+            continue
+        prof_col = "professional" if "professional" in df.columns else "professional_id"
+        for prof, sid, wm in zip(df[prof_col], df["slot_id"], df["work_mode"]):
+            prof = str(prof or "").strip().upper()
+            if (
+                str(wm or "").strip().upper() != "PEONADA"
+                or str(sid or "").strip().upper() in review_upper
+                or prof in {"", "NONE", "NAN", UNCOVERED_PROFESSIONAL}
+            ):
+                continue
+            out[prof] = out.get(prof, 0) + 1
     return out
 
 
@@ -322,14 +384,22 @@ def generate_weekday(
             exclude_work_modes=("PEONADA",),
         )
         month_common["prior_no_presential_counts"] = prior_nopres
-        # Acumulat d'ORDINÀRIES (PRES + NP sense peonades) per a l'equitat
-        # acumulada del tram 4 (`cum_tot_l1`/`cum_tot_linf` a core.py) — el
-        # solver llegeix `prior_total_machine_counts`; sense aquesta clau
-        # l'equitat acumulada d'ordinàries és un no-op silenciós.
+        # Acumulat del TOTAL (PRES + NP, peonades incloses) i de les
+        # peonades per a l'equitat acumulada del total (`cum_tot_l1`/
+        # `cum_tot_linf` a core.py).
+        prior_nopres_all = _accumulate_counts_by_presentiality(
+            schedule_frames, review_slots, "NO_PRESENCIAL",
+        )
         month_common["prior_total_machine_counts"] = {
-            p: prior_pres.get(p, 0) + prior_nopres.get(p, 0)
-            for p in set(prior_pres) | set(prior_nopres)
+            p: prior_pres.get(p, 0) + prior_nopres_all.get(p, 0)
+            for p in set(prior_pres) | set(prior_nopres_all)
         }
+        month_common["prior_peonada_counts"] = _accumulate_peonades(
+            schedule_frames, review_slots)
+        month_common["prior_review_counts"] = _accumulate_review_counts(
+            schedule_frames, review_slots)
+        month_common["prior_review_targets"] = _accumulate_review_targets(
+            metrics_frames)
         # Quotes justes dels mateixos mesos, cadascuna calculada amb la
         # capacitat del seu mes (absències incloses). Sense elles, el target
         # acumulat es repartia amb la capacitat del mes actual i qui havia

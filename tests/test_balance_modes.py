@@ -187,6 +187,18 @@ class TestBalanceProposal:
         assert pd.read_csv(bp.SCHEDULE_PATH).iloc[0]["professional"] == "P1"
 
 
+    def test_proposal_of_another_year_is_not_applied(self, tmp_path, monkeypatch):
+        # Proposta pendent del 2026 i calendari actual del 2027 (s'ha canviat
+        # l'àmbit): aplicar-la substituïa el 2027 pel 2026.
+        self._write(tmp_path, monkeypatch, "P1", "P2")
+        pd.read_csv(bp.SCHEDULE_PATH).assign(day="2027-01-04").to_csv(
+            bp.SCHEDULE_PATH, index=False,
+        )
+        assert not bp.proposal_exists()
+        assert bp.apply_proposal() == 0
+        assert pd.read_csv(bp.SCHEDULE_PATH).iloc[0]["day"] == "2027-01-04"
+
+
 MON2 = "2026-01-12"  # dilluns de la setmana següent (W03)
 
 

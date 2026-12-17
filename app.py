@@ -369,6 +369,24 @@ if st.session_state.get("no_active_session"):
 # «➕ Nova sessió»): la carpeta de la sessió actual es reanomena i tot el
 # treball segueix intacte. (L'any ja no hi intervé: és un àmbit.)
 _prev_loaded_str = st.session_state.get("loaded_session_dir")
+
+
+def _previous_section_title() -> str:
+    """Títol de la sessió carregada abans del canvi, tal com el va escriure
+    l'usuari (session.txt). Deduir-lo del nom de la carpeta tallava un
+    any final com si fos del format antic: «Grup 2026» tornava com «Grup»,
+    i això reanomenava la sessió sense demanar-ho o, si «Grup» ja existia,
+    deixava l'app rellançant-se sense parar."""
+    if _prev_loaded_str:
+        _title = str(
+            session_store.read_session_metadata(Path(_prev_loaded_str)).get("section", "")
+            or ""
+        ).strip()
+        if _title:
+            return _title
+    return infer_section_year_from_session_name(previous_session_identity or "")[0]
+
+
 if (
     session_identity_changed
     and not is_app_boot
@@ -377,9 +395,7 @@ if (
 ):
     # Títol buidat: no és cap nom (abans creava i obria una sessió nova
     # «Seccio»). Es torna al títol anterior.
-    st.session_state["_pending_section_name"] = infer_section_year_from_session_name(
-        previous_session_identity or ""
-    )[0]
+    st.session_state["_pending_section_name"] = _previous_section_title()
     st.rerun()
 if (
     session_identity_changed
@@ -388,11 +404,8 @@ if (
     and section_name.strip()
 ):
     _prev_dir = Path(_prev_loaded_str)
-    # Títol al qual es torna si el reanomenament no es pot fer. Amb els
-    # noms nous (sense any) és el nom sencer de la carpeta anterior.
-    _prev_section = infer_section_year_from_session_name(
-        previous_session_identity or ""
-    )[0]
+    # Títol al qual es torna si el reanomenament no es pot fer.
+    _prev_section = _previous_section_title()
     # Es comparen els NOMS: a Windows dos camins que només difereixen en
     # majúscules són iguals i un canvi «equip» → «Equip» no reanomenava (i
     # acabava obrint una altra sessió).

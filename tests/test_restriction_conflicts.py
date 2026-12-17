@@ -147,7 +147,7 @@ class TestFixedMachinesConflicts:
 class TestGuardsConflicts:
     def test_conflict_detected(self):
         initial = _initial([
-            ("2026-06-01", "MATI", "TC4", "AA", "PRESENCIAL"),
+            ("2026-06-01", "TARDA", "TC4", "AA", "PRESENCIAL"),
         ])
         guards = pd.DataFrame({
             "professional_id": ["AA"], "day": ["2026-06-01"],
@@ -156,3 +156,37 @@ class TestGuardsConflicts:
         assert len(msgs) == 1
         assert "AA" in msgs[0]
         assert "2026-06-01" in msgs[0]
+
+    def test_morning_of_guard_day_is_allowed(self):
+        # El matí del dia de guàrdia és permès: no és cap conflicte.
+        initial = _initial([
+            ("2026-06-01", "MATI", "TC4", "AA", "NO_PRESENCIAL"),
+        ])
+        guards = pd.DataFrame({
+            "professional_id": ["AA"], "day": ["2026-06-01"],
+            "guard_kind": ["guardia"],
+        })
+        assert detect_guards_conflicts(initial, guards) == []
+
+    def test_post_guard_day_is_checked_across_years(self):
+        # La postguàrdia del 31/12 és l'1/1 de l'any següent.
+        initial = _initial([
+            ("2027-01-01", "MATI", "TC4", "AA", "PRESENCIAL"),
+        ])
+        guards = pd.DataFrame({
+            "professional_id": ["AA"], "day": ["2026-12-31"],
+            "guard_kind": ["guardia"],
+        })
+        msgs = detect_guards_conflicts(initial, guards)
+        assert len(msgs) == 1 and "2027-01-01" in msgs[0]
+
+    def test_reinforcement_blocks_only_the_afternoon(self):
+        initial = _initial([
+            ("2026-06-01", "NIT", "TC4", "AA", "NO_PRESENCIAL"),
+            ("2026-06-02", "MATI", "TC4", "AA", "PRESENCIAL"),
+        ])
+        guards = pd.DataFrame({
+            "professional_id": ["AA"], "day": ["2026-06-01"],
+            "guard_kind": ["refuerzo"],
+        })
+        assert detect_guards_conflicts(initial, guards) == []

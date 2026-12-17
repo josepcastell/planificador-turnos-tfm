@@ -195,22 +195,29 @@ def _redraw_outdated_pdfs(
     container=None,
 ) -> None:
     """Si el codi que dibuixa el PDF és més nou que el PDF desat (p. ex.
-    després d'actualitzar el programa, que n'ha canviat el disseny), torna
-    a dibuixar els PDF d'aquests mesos. Només un intent per sessió i versió:
-    si fallés, no es reintenta a cada clic."""
+    després d'actualitzar el programa, que n'ha canviat el disseny) o el
+    calendari ha canviat després del PDF (un ajust ràpid fet des de l'altre
+    any, que toca el calendari desat d'aquest), torna a dibuixar els PDF
+    d'aquests mesos. Només un intent per sessió i versió: si fallés, no es
+    reintenta a cada clic."""
     import src.tools.export_monthly_pdfs as _exporter
-    code_mtime = Path(_exporter.__file__).stat().st_mtime
+    if not Path(weekday_schedule_path).exists():
+        return
+    newer_than = max(
+        Path(_exporter.__file__).stat().st_mtime,
+        Path(weekday_schedule_path).stat().st_mtime,
+    )
     pdf_dir = pdf_output_dir / "entre_setmana"
     stale = [
         m for m in months
         if (pdf_dir / f"general_calendar_{year}_{m:02d}.pdf").exists()
-        and (pdf_dir / f"general_calendar_{year}_{m:02d}.pdf").stat().st_mtime < code_mtime
+        and (pdf_dir / f"general_calendar_{year}_{m:02d}.pdf").stat().st_mtime < newer_than
     ]
     tried = st.session_state.setdefault("pdf_redraw_tried", set())
-    stale = [m for m in stale if (year, m, code_mtime) not in tried]
-    if not stale or not Path(weekday_schedule_path).exists():
+    stale = [m for m in stale if (year, m, newer_than) not in tried]
+    if not stale:
         return
-    tried.update((year, m, code_mtime) for m in stale)
+    tried.update((year, m, newer_than) for m in stale)
     export_general_weekday_pdf(
         weekday_schedule_path, professionals_path, pdf_output_dir,
         year, stale, container=container,

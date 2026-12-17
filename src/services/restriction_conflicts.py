@@ -274,8 +274,11 @@ def detect_fixed_machines_conflicts(
 def detect_guards_conflicts(
     initial: pd.DataFrame, guards: pd.DataFrame,
 ) -> list[str]:
-    """Per cada guàrdia (prof, day), comprova si l'inicial té el prof
-    amb PRES aquell mateix dia (conflicte amb postguàrdia)."""
+    """Per cada guàrdia (prof, day), comprova el que la guàrdia bloqueja de
+    debò: la TARDA i la NIT del dia de guàrdia (el reforç, només la tarda) i
+    el dia sencer de POSTGUÀRDIA (l'endemà, també si cau a l'any següent).
+    El matí del dia de guàrdia és permès: abans es marcava com a conflicte
+    després de qualsevol generació normal."""
     if initial.empty or guards is None or guards.empty:
         return []
     if not {"professional_id", "day"}.issubset(guards.columns):
@@ -285,17 +288,34 @@ def detect_guards_conflicts(
     init = initial.copy()
     init["_pid"] = init["professional"].map(_norm_pid)
     init["_day"] = pd.to_datetime(init["day"], errors="coerce").dt.strftime("%Y-%m-%d")
+    init["_fr"] = (
+        init["franja"].fillna("").astype(str).str.strip().str.upper()
+        if "franja" in init.columns else ""
+    )
     msgs = []
     for row in guards.itertuples(index=False):
         pid = _norm_pid(getattr(row, "professional_id", ""))
-        day = str(getattr(row, "day", "")).strip()
-        if not pid or not day:
+        day_ts = pd.to_datetime(str(getattr(row, "day", "")).strip(), errors="coerce")
+        if not pid or pd.isna(day_ts):
             continue
-        mask = (init["_pid"] == pid) & (init["_day"] == day)
-        if mask.any():
-            n = int(mask.sum())
+        day = day_ts.strftime("%Y-%m-%d")
+        kind = str(getattr(row, "guard_kind", "") or "").strip().lower()
+        reforc = kind in {"refuerzo", "reforç", "reforc"}
+        blocked = {"TARDA"} if reforc else {"TARDA", "NIT"}
+        mine = init["_pid"] == pid
+        n = int((mine & (init["_day"] == day) & init["_fr"].isin(blocked)).sum())
+        if n:
+            franges = "la tarda" if reforc else "la tarda o la nit"
             msgs.append(
-                f"**{pid}** té guàrdia el {day} però l'inicial li assigna "
-                f"{n} slot(s) aquell dia."
+                f"**{pid}** té {'reforç' if reforc else 'guàrdia'} el {day} però "
+                f"l'inicial li assigna {n} activitat(s) a {franges}."
             )
+        if not reforc:
+            post = (day_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            n_post = int((mine & (init["_day"] == post)).sum())
+            if n_post:
+                msgs.append(
+                    f"**{pid}** fa postguàrdia el {post} però l'inicial li "
+                    f"assigna {n_post} activitat(s) aquell dia."
+                )
     return msgs

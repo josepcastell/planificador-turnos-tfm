@@ -124,12 +124,20 @@ def _spec_for_franja(spec, franja):
 
 
 def make_can_do(eligibility_df=None, presence_mode_by_prof=None,
-                wheel_members=None, fixed_preassignments=None):
+                wheel_members=None, fixed_preassignments=None,
+                review_slots=None, unavailability_df=None):
     """(facultatiu, slot) → pot fer-lo? Les mateixes regles dures que el
     model: exclusions `allowed=0` (`_add_eligibility_hard`),
-    `presence_mode` (`_add_presence_mode_constraints`) i integrants de les
-    rodes (`_add_wheel_membership_constraints`). A més, qui té una
-    preassignació fixa (màquina fixa) en una franja no pot fer-hi res més."""
+    `presence_mode` (`_add_presence_mode_constraints`), integrants de les
+    rodes (`_add_wheel_membership_constraints`) i indisponibilitats
+    (`unavailability_df`: absències, dies no laborables, tarda de guàrdia,
+    franges bloquejades). A més, qui té una preassignació fixa (màquina
+    fixa) en una franja no pot fer-hi res més — tret de les revisions i
+    les reserves de guàrdia, que no ocupen la franja.
+
+    `can_do.unit(p, unit)` respon el mateix per a un bloc vinculat: el pot
+    fer si pot fer cada membre i, a cada franja on té una màquina fixa,
+    algun membre del bloc n'és la màquina fixa."""
     denied: set = set()
     if eligibility_df is not None and not getattr(eligibility_df, "empty", True):
         for r in eligibility_df.itertuples(index=False):
@@ -145,6 +153,12 @@ def make_can_do(eligibility_df=None, presence_mode_by_prof=None,
         (str(d), str(s).strip().upper()): {str(m).strip().upper() for m in ms}
         for (d, s), ms in (wheel_members or {}).items()
     }
+    # Revisions i reserves de guàrdia: no ocupen la franja (no compten per
+    # a la doble feina, `_add_daily_compat_constraints`), així que una
+    # màquina fixa sobre una revisió no treu la resta del matí.
+    free_slots = _norm_set(review_slots) | {
+        str(s).strip().upper() for s in GUARDS_RESERVED_SLOT_IDS
+    }
     busy: dict = {}
     fp = fixed_preassignments
     if fp is not None and not getattr(fp, "empty", True):
@@ -155,12 +169,32 @@ def make_can_do(eligibility_df=None, presence_mode_by_prof=None,
                     continue
             except (TypeError, ValueError):
                 continue
+            sid = normalize_slot(str(getattr(r, "slot_id", "")))
+            if sid.strip().upper() in free_slots:
+                continue
             key = (str(getattr(r, "professional_id", "")).strip().upper(),
                    str(getattr(r, "day", "")).strip(),
                    str(getattr(r, "franja", "") or "").strip().upper())
-            busy.setdefault(key, set()).add(normalize_slot(str(getattr(r, "slot_id", ""))))
+            busy.setdefault(key, set()).add(sid)
 
-    def can_do(p, sk):
+    # Indisponibilitats per (facultatiu, dia): [(franja, presencialitat)],
+    # camp buit = tot (com `_add_unavailability_constraints`).
+    blocked: dict = {}
+    ud = unavailability_df
+    if ud is not None and not getattr(ud, "empty", True) and "day" in ud.columns:
+        def _uv(v):
+            s = "" if v is None or (isinstance(v, float) and v != v) else str(v)
+            s = s.strip().upper()
+            return "" if s in ("NAN", "NONE") else s
+        for r in ud.itertuples(index=False):
+            blocked.setdefault(
+                (str(getattr(r, "professional_id", "")).strip().upper(),
+                 str(getattr(r, "day", "")).strip()),
+                [],
+            ).append((_uv(getattr(r, "franja", "")),
+                      _uv(getattr(r, "presentiality", ""))))
+
+    def _allowed(p, sk):
         if (str(p), str(sk[2])) in denied:
             return False
         mode = modes.get(str(p))
@@ -170,8 +204,32 @@ def make_can_do(eligibility_df=None, presence_mode_by_prof=None,
         members = wheels.get((str(sk[0]), str(sk[2]).strip().upper()))
         if members is not None and pu not in members:
             return False
-        taken = busy.get((pu, str(sk[0]), str(sk[1]).upper()))
-        return not taken or str(sk[2]) in taken
+        for fr, pres in blocked.get((pu, str(sk[0])), ()):
+            if (not fr or fr == str(sk[1]).upper()) and (
+                not pres or pres == str(sk[3]).upper()
+            ):
+                return False
+        return True
+
+    def _free_franja(p, unit):
+        pu = str(p).strip().upper()
+        for fr in {str(sk[1]).upper() for sk in unit}:
+            taken = busy.get((pu, str(unit[0][0]), fr))
+            if taken and not any(
+                str(sk[2]) in taken for sk in unit if str(sk[1]).upper() == fr
+            ):
+                return False
+        return True
+
+    def can_do(p, sk):
+        return _allowed(p, sk) and _free_franja(p, [sk])
+
+    def can_do_unit(p, unit):
+        return all(_allowed(p, sk) for sk in unit) and _free_franja(p, unit)
+
+    can_do.unit = can_do_unit
+    # Sense mirar la màquina fixa: per a les revisions, que no ocupen franja.
+    can_do.allowed = _allowed
     return can_do
 
 
@@ -189,9 +247,12 @@ def _day_unit_limit(kind, spec, prof, can_do=None):
         units += [[sk] for sk in presential_keys]
     else:
         units = list(coupling_groups) + [[sk] for sk in machine_keys]
+    unit_ok = getattr(can_do, "unit", None) or (
+        lambda p, u: all(can_do(p, sk) for sk in u)
+    )
     np_fr, pres_fr = set(), set()
     for u in units:
-        if u and (can_do is None or all(can_do(prof, sk) for sk in u)):
+        if u and (can_do is None or unit_ok(prof, u)):
             (pres_fr if is_pres(u) else np_fr).add(str(u[0][1]).upper())
     night = int("NIT" in np_fr or "NIT" in pres_fr)
     day_np = np_fr - {"NIT"}
@@ -430,7 +491,19 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
     # Franja (mínim, màxim) per facultatiu: vegeu `_share_bands` (una quota
     # entera donava sempre el residu al mateix).
     if mode == "activitat":
-        targets = _share_bands(load, month_capacity)
+        # Ningú rep més instàncies de les que pot fer: una per franja els
+        # dies que hi és i la pot fer (exclusions, rodes, indisponibilitats).
+        # Si no, la part impossible quedava com a excés dels companys i se
+        # l'emportava el comodí amb habituals lliures.
+        def _act_limit(p):
+            return sum(
+                len({str(sk[1]).upper() for sk in act_keys_by_day.get(d, [])
+                     if can_do is None or can_do(p, sk)})
+                for d in active_days_by_prof[p]
+            )
+        targets = _share_bands(load, month_capacity, {
+            p: _act_limit(p) for p in actius
+        })
     else:
         # Ningú rep més del que pot fer sense doble feina (exclusions
         # incloses): la seva part passa als altres o queda per al comodí.
@@ -512,7 +585,11 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
         rest_load += len(fg) + len(fm)
 
     rest_actius = sorted(month_capacity_all)
-    rest_targets = _share_bands(rest_load, month_capacity_all)
+    rest_targets = _share_bands(rest_load, month_capacity_all, {
+        p: sum(_day_unit_limit("total", rest_specs[d], p, can_do)
+               for d in active_days_by_prof[p])
+        for p in rest_actius
+    })
     rest_short_terms: list = []
     rest_over_terms: list = []
     for p in rest_actius:

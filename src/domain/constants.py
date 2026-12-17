@@ -176,6 +176,12 @@ SOLVER_WEIGHTS = {
     #     en mínims locals i l'overage augmenta — el separar tiers manté
     #     l'optimitzaci'o ordenada.
     "tld_usage": 100_000,
+    # Cada peonada (feina de més que el solver marca a un habitual quan ha
+    # de passar de la seva part): per sota del comodí, perquè el sobrant el
+    # facin primer els habituals (fins al sostre mensual), i prou perquè no
+    # se'n marquin sense necessitat (abans eren gratuïtes i servien per
+    # deixar el mateix facultatiu per sota de la seva part).
+    "peonada": 30_000,
     # Equitat de PRESENCIALITATS per facultatiu, col·lapsant parells
     # vinculats (igual que fa la UI a Mètriques) i amb target individual
     # proporcional a la jornada. Es minimitza en DUES dimensions:

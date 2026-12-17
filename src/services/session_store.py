@@ -215,6 +215,21 @@ def _spec_stored_path(spec: SessionFileSpec, year: int) -> Path:
     return Path(template.format(year=year))
 
 
+def stored_schedule_path(session_dir: Path, year: int) -> Path:
+    """On es desa, dins la carpeta de sessió, el calendari generat d'un any."""
+    spec = next(s for s in _SESSION_FILE_REGISTRY if s.path_template == "outputs/schedule_weekday.csv")
+    return session_dir / _spec_stored_path(spec, year)
+
+
+def _has_year_versions(session_dir: Path, spec: SessionFileSpec) -> bool:
+    """La sessió ja té aquest fitxer desat amb l'any al nom (algun any)."""
+    if not spec.stored_template:
+        return False
+    pattern = Path(spec.stored_template.format(year="[0-9][0-9][0-9][0-9]"))
+    folder = session_dir / pattern.parent
+    return folder.is_dir() and any(folder.glob(pattern.name))
+
+
 def safe_session_name(title: str) -> str:
     """Nom de la carpeta d'una sessió a partir del títol del calendari."""
     return "".join(
@@ -485,7 +500,13 @@ def load_session_folder(session_dir: Path, year: int, month: int, pdf_output_dir
     any es buiden o s'esborren. Abans només se'n copiaven els que hi havia,
     i el que quedava de la sessió (o de l'any) anterior —el calendari
     generat, les franges puntuals, els facultatius— es barrejava amb la
-    sessió nova i el següent desat l'hi deixava per sempre."""
+    sessió nova i el següent desat l'hi deixava per sempre.
+
+    Una proposta d'equilibri pendent sempre queda descartada: era la
+    diferència contra el calendari que es deixa (d'una altra sessió o
+    d'un altre any) i aplicar-la el substituïa pel d'aquell altre any."""
+    from src.services.balance_proposal import discard_proposal
+    discard_proposal()
     copied = 0
     try:
         meta_year = int(read_session_metadata(session_dir).get("year", year))
@@ -496,10 +517,15 @@ def load_session_folder(session_dir: Path, year: int, month: int, pdf_output_dir
             continue
         current_path = _spec_path(spec, year)
         source = session_dir / _spec_stored_path(spec, year)
-        if not source.exists() and spec.stored_template and meta_year == year:
+        if (
+            not source.exists() and spec.stored_template and meta_year == year
+            and not _has_year_versions(session_dir, spec)
+        ):
             # Sessions antigues: el fitxer generat es desava sense l'any.
-            # Només val per a l'any de la sessió; per a un altre any seria
-            # el calendari equivocat.
+            # Només val per a l'any de la sessió i mentre la sessió no tingui
+            # cap versió amb any: session.txt pren l'any de l'àmbit en cada
+            # desat, i el fitxer antic (d'un altre any) entrava al calendari
+            # nou i s'hi barrejava en generar.
             alt_source = session_dir / current_path
             source = alt_source if alt_source.exists() else source
         if source.exists() and source.stat().st_size > 0:

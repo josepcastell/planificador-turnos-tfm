@@ -95,6 +95,18 @@ def test_legacy_calendar_without_year_only_loads_for_its_own_year(tmp_path, monk
     assert _rows(Path("outputs/schedule_weekday.csv")) == ["2026-05-04"]
 
 
+def test_legacy_calendar_is_ignored_once_the_session_has_dated_ones(tmp_path, monkeypatch):
+    # session.txt pren l'any de l'àmbit en cada desat: una sessió antiga que
+    # ja treballa amb anys (2026 desat amb l'any al nom) i ara és al 2027
+    # no ha de carregar el fitxer antic sense any (del 2026) com a 2027.
+    monkeypatch.chdir(tmp_path)
+    old = _session(tmp_path / "sessions", "Antiga", year=2027)
+    _write(old / "outputs/schedule_weekday.csv", "day\n2026-05-04\n")
+    _write(old / "outputs/schedule_weekday_2026.csv", "day\n2026-05-04\n")
+    session_store.load_session_folder(old, 2027, 1, tmp_path / "pdfs")
+    assert not Path("outputs/schedule_weekday.csv").exists()
+
+
 def test_balance_rules_and_peonada_cap_travel_with_the_session(tmp_path, monkeypatch):
     feina = tmp_path / "feina"
     monkeypatch.chdir(_mk(feina))
@@ -273,3 +285,58 @@ print('OK')
 def test_restoring_a_version_keeps_the_unsaved_work_in_the_safety_version(tmp_path):
     res = _run_app_in(tmp_path, _RESTORE_SCRIPT)
     assert res.returncode == 0, res.stderr[-3000:]
+
+
+_EMPTY_TITLE_SCRIPT = """
+import sys
+from pathlib import Path
+from streamlit.testing.v1 import AppTest
+
+root = Path('Sessions_planificador')
+def mk(folder, section):
+    d = root / folder
+    (d / 'data').mkdir(parents=True, exist_ok=True)
+    (d / 'session.txt').write_text(
+        'year=2026\\nmonth=1\\nsection=' + section + '\\n', encoding='utf-8')
+    (d / 'data' / 'professionals.csv').write_text(
+        'professional_id,name,fallback\\nFA,FA,0\\n', encoding='utf-8')
+    (d / '.carry_forward_seeded').write_text('x')
+mk('Grup_2026', 'Grup 2026')
+if @AMB_GRUP@:
+    mk('Grup', 'Grup')
+(root / '.last_session').write_text('Grup_2026')
+(root / '.year_scope_migrated').write_text('x')
+
+at = AppTest.from_file('app.py', default_timeout=120)
+at.run()
+if at.text_input(key='section_name_for_manifest').value != 'Grup 2026':
+    print('ERROR: titol inicial', at.text_input(key='section_name_for_manifest').value, file=sys.stderr); sys.exit(1)
+at.text_input(key='section_name_for_manifest').set_value('').run()
+if at.exception:
+    print('EXCEPCIO:', at.exception[0].value, file=sys.stderr); sys.exit(1)
+titol = at.text_input(key='section_name_for_manifest').value
+carpeta = Path(at.session_state['loaded_session_dir']).name
+carpetes = sorted(p.name for p in root.iterdir() if p.is_dir())
+esperades = ['Grup', 'Grup_2026'] if @AMB_GRUP@ else ['Grup_2026']
+if titol != 'Grup 2026' or carpeta != 'Grup_2026' or carpetes != esperades:
+    print('ERROR:', titol, carpeta, carpetes, file=sys.stderr); sys.exit(1)
+print('OK')
+"""
+
+
+@pytest.mark.parametrize("amb_grup", [False, True])
+def test_emptying_a_title_ending_in_a_year_restores_it(tmp_path, amb_grup):
+    # «Grup 2026» buidat tornava com «Grup»: reanomenava la sessió sense
+    # demanar-ho o, si «Grup» ja existia, l'app es rellançava sense parar.
+    res = _run_app_in(tmp_path, _EMPTY_TITLE_SCRIPT.replace("@AMB_GRUP@", str(amb_grup)))
+    assert res.returncode == 0, res.stderr[-3000:]
+
+
+def test_loading_a_session_drops_a_pending_balance_proposal(tmp_path, monkeypatch):
+    # Una proposta d'equilibri pendent és del calendari que hi havia: en
+    # carregar una altra sessió o un altre any s'aplicava al nou.
+    monkeypatch.chdir(tmp_path)
+    _write(Path("outputs/schedule_weekday_proposta.csv"), "day\n2026-05-04\n")
+    s = _session(tmp_path / "sessions", "Altra", year=2027)
+    session_store.load_session_folder(s, 2027, 1, tmp_path / "pdfs")
+    assert not Path("outputs/schedule_weekday_proposta.csv").exists()

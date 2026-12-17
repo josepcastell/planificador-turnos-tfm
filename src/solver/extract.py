@@ -145,8 +145,11 @@ def _extract_solution(solver, x, professionals, real_professionals, active_profe
         f"max={solver.Value(max_rm) / 100:.1f} | "
         f"min={solver.Value(min_rm) / 100:.1f} | "
         f"diferència={solver.Value(spread_rm) / 100:.1f}",
+        # La desviació és la suma, per facultatiu i tipus, de revisions fora
+        # de la part justa (segons la jornada), del mes i acumulada.
         f"Equitat revisió: max={solver.Value(max_review_rm)} | "
-        f"min={solver.Value(min_review_rm)} | diferència={solver.Value(spread_review_rm)}",
+        f"min={solver.Value(min_review_rm)} | "
+        f"fora de la part justa={solver.Value(spread_review_rm)}",
     ]
 
     # Marcador per a la UI: slots no-presencials ordinaris que el solver

@@ -70,6 +70,50 @@ def _refresh_operational_layer(days, absences_path: Path, guards_path: Path) -> 
             )
 
 
+def _apply_to_other_years(first: date, last: date, year: int, apply) -> str:
+    """Aplica l'ajust als calendaris DESATS dels altres anys que toca (una
+    absència del 28/12 al 08/01, la postguàrdia del 31/12) i en retorna el
+    resum per al missatge. `apply(df)` cobreix les caselles i retorna
+    (cobertes, forats, detall). Abans només es tocava el calendari obert i,
+    en canviar d'any, el facultatiu continuava assignat dins l'absència.
+    El PDF d'aquell any es torna a dibuixar en obrir-lo (el calendari és
+    més nou que el PDF)."""
+    loaded = st.session_state.get("loaded_session_dir")
+    if not loaded:
+        return ""
+    from src.services.session_store import stored_schedule_path
+    parts = []
+    for y in range(first.year, last.year + 1):
+        if y == int(year):
+            continue
+        path = stored_schedule_path(Path(loaded), y)
+        if not path.exists() or path.stat().st_size == 0:
+            continue
+        try:
+            df_y = pd.read_csv(path, dtype=str).fillna("")
+        except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+            continue
+        if not {"day", "franja", "slot_id", "professional"}.issubset(df_y.columns):
+            continue
+        covered, holes, _detail = apply(df_y)
+        if covered or holes:
+            df_y.to_csv(path, index=False)
+            parts.append(
+                f" Calendari del {y}: {covered} caselles cobertes"
+                + (f", {holes} SENSE COBRIR" if holes else "") + "."
+            )
+    return "".join(parts)
+
+
+def _absence_mask(df: pd.DataFrame, prof: str, d_ini: date, d_fi: date) -> pd.Series:
+    dd = pd.to_datetime(df["day"], errors="coerce")
+    return (
+        (df["professional"].str.strip().str.upper() == str(prof).strip().upper())
+        & (dd >= pd.Timestamp(d_ini))
+        & (dd <= pd.Timestamp(d_fi))
+    )
+
+
 def _append_row(path: Path, header_cols: list[str], row: dict) -> None:
     """Afegeix una fila a un CSV de dades, creant-lo amb capçalera si cal."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,7 +135,6 @@ def _row_label(row) -> str:
 
 _ELIGIBILITY_PATH = Path("data/eligibility.csv")
 _BLOCKED_SHIFTS_PATH = Path("data/blocked_shifts.csv")
-_REDUCTIONS_PATH = Path("data/reductions/assignments.csv")
 # Restriccions › Absències › Per dies concrets (el solver les tracta com a
 # absència de dia sencer).
 _DAY_UNAVAILABILITY_PATH = Path("data/weekday/unavailability.csv")
@@ -205,19 +248,6 @@ class _Rules:
                 self.guard_days.add((pid, gd.isoformat()))
                 self.post_days.add((pid, (gd + timedelta(days=1)).isoformat()))
 
-        redd = _read_csv_or_empty(_REDUCTIONS_PATH)
-        self.reductions: list = []
-        if not redd.empty and {"professional_id", "start_day", "end_day", "reduction_pct"}.issubset(redd.columns):
-            for r in redd.itertuples(index=False):
-                try:
-                    self.reductions.append((
-                        str(r.professional_id).strip().upper(),
-                        date.fromisoformat(str(r.start_day)[:10]),
-                        date.fromisoformat(str(r.end_day)[:10]),
-                        float(r.reduction_pct),
-                    ))
-                except (ValueError, TypeError):
-                    continue
 
     def load_wheel_members(self, schedule: pd.DataFrame) -> None:
         """Integrants de les rodes per als dies de `schedule`, amb la mateixa
@@ -229,16 +259,12 @@ class _Rules:
             self.wheel_members = {}
 
     def cap_pct(self, p: str, ym: str) -> float:
+        """Jornada com la del solver: un 20% menys per cada dia laborable
+        de la setmana que no treballa. (Abans també llegia
+        data/reductions/assignments.csv, que no escriu cap pantalla ni fa
+        servir el solver: un fitxer antic hi podia canviar el substitut.)"""
         c = 100.0
         c -= 20.0 * len(self.nonw.get(p, set()) & set(_WD_CODES[:5]))
-        m_ini = date.fromisoformat(ym + "-01")
-        m_fi = (pd.Timestamp(m_ini) + pd.offsets.MonthEnd(0)).date()
-        actives = [
-            pct for (pid, s, e, pct) in self.reductions
-            if pid == p and s <= m_fi and e >= m_ini
-        ]
-        if actives:
-            c -= max(actives)
         return max(c, 10.0)
 
     def blocked(self, p: str, day_iso: str, franja: str) -> bool:
@@ -531,25 +557,27 @@ def _quick_add_absence(
             if df is not None and not df.empty and {
                 "day", "franja", "slot_id", "professional",
             }.issubset(df.columns):
-                dd = pd.to_datetime(df["day"], errors="coerce")
-                mask = (
-                    (df["professional"].str.strip().str.upper() == str(prof).strip().upper())
-                    & (dd >= pd.Timestamp(d_ini))
-                    & (dd <= pd.Timestamp(d_fi))
-                )
+                mask = _absence_mask(df, prof, d_ini, d_fi)
                 affected = int(mask.sum())
                 if affected:
                     covered, holes, detail = _cover_professional_cells(
                         df, mask, prof, profs,
                         absences_path, guards_path, professionals_path,
                     )
+            other = _apply_to_other_years(
+                d_ini, d_fi, year,
+                lambda d: _cover_professional_cells(
+                    d, _absence_mask(d, prof, d_ini, d_fi), prof, profs,
+                    absences_path, guards_path, professionals_path,
+                ),
+            )
             if affected:
                 msg = (
                     f"Absència introduïda: {prof} ({atype}) {d_ini}→{d_fi}. "
                     f"{covered} caselles cobertes"
                     + (f" ({detail})" if detail else "")
                     + (f"; {holes} SENSE COBRIR, en vermell (cap candidat)" if holes else "")
-                    + "."
+                    + "." + other
                 )
                 _save_and_rerender(
                     df, professionals_path, pdf_output_dir, year, selected_months, msg,
@@ -557,7 +585,7 @@ def _quick_add_absence(
             else:
                 st.toast(
                     f"Absència registrada: {prof} ({atype}) {d_ini}→{d_fi} "
-                    "(cap assignació afectada al calendari actual).",
+                    "(cap assignació afectada al calendari actual)." + other,
                     icon="✅",
                 )
                 st.rerun()
@@ -607,6 +635,14 @@ def _quick_add_guard(
                     df, prof, g_day, profs,
                     absences_path, guards_path, professionals_path,
                 )
+            # La postguàrdia del 31/12 és l'1/1 de l'any següent.
+            other = _apply_to_other_years(
+                g_day, g_day + timedelta(days=1), year,
+                lambda d: _apply_guard(
+                    d, prof, g_day, profs,
+                    absences_path, guards_path, professionals_path,
+                ),
+            )
             if covered or holes:
                 msg = (
                     f"Guàrdia introduïda: {prof} el {g_day} (postguàrdia "
@@ -614,7 +650,7 @@ def _quick_add_guard(
                     f"{covered} caselles cobertes"
                     + (f" ({detail})" if detail else "")
                     + (f"; {holes} SENSE COBRIR, en vermell (cap candidat)" if holes else "")
-                    + "."
+                    + "." + other
                 )
                 _save_and_rerender(
                     df, professionals_path, pdf_output_dir, year, selected_months, msg,
@@ -622,7 +658,7 @@ def _quick_add_guard(
             else:
                 st.toast(
                     f"Guàrdia registrada: {prof} el {g_day} (cap assignació "
-                    "afectada al calendari actual).",
+                    "afectada al calendari actual)." + other,
                     icon="✅",
                 )
                 st.rerun()
