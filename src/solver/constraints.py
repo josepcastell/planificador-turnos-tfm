@@ -253,8 +253,8 @@ def _add_daily_compat_constraints(model, x, professionals, slot_rows, unique_day
                                   links_by_wf=None, unlimited_professionals=None,
                                   pres_flip=None, overload=None):
     """Màxim 1 màquina per facultatiu i franja (presencial O no presencial:
-    ningú pot estar a dues màquines el mateix matí/tarda) i màxim 1 slot
-    PRESENCIAL per facultatiu i dia.
+    ningú pot estar a dues màquines el mateix matí, tarda o nit) i màxim 1
+    slot PRESENCIAL per facultatiu i dia (la nit no hi compta).
 
     Els BLOCS vinculats compten com una sola màquina NOMÉS els (dia-setmana,
     franja) on el vincle aplica (`links_by_wf`; clau ('', '') = globals) —
@@ -297,7 +297,9 @@ def _add_daily_compat_constraints(model, x, professionals, slot_rows, unique_day
         for day in unique_days:
             day_rows = rows_by_day.get(day, [])
             wd = _weekday_code(day)
-            for franja in ["MATI", "TARDA"]:
+            # La NIT també: dues activitats de nit alhora són doble feina,
+            # com al matí i a la tarda (abans quedava fora i no es veia).
+            for franja in ["MATI", "TARDA", "NIT"]:
                 franja_rows = [
                     r for r in day_rows
                     if str(r.franja) == franja

@@ -44,6 +44,32 @@ def _default_day(year: int, month: int) -> date:
         return date.today()
 
 
+def _refresh_operational_layer(days, absences_path: Path, guards_path: Path) -> None:
+    """Refà data/derived (guàrdies, postguàrdies, indisponibilitats) dels
+    anys dels dies tocats. El PDF i l'Excel en llegeixen la guàrdia, la PG
+    i les absències: sense això, una guàrdia o absència afegida aquí no hi
+    sortia fins al Generar següent (i el PDF i l'Excel no coincidien)."""
+    import contextlib
+    import io
+    from src.tools.prepare_operational_constraints import prepare_operational_constraints
+    for year in sorted({d.year for d in days}):
+        base = Path(f"data/base_calendar_{year}.csv")
+        if not base.exists() or base.stat().st_size == 0:
+            continue
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                prepare_operational_constraints(
+                    str(base), str(guards_path), str(absences_path),
+                    str(_DAY_UNAVAILABILITY_PATH),
+                    "data/weekday/preassignments.csv", "data/derived",
+                )
+        except Exception as exc:
+            st.warning(
+                f"S'ha desat, però el PDF i l'Excel del {year} no ho mostraran "
+                f"fins que torneu a generar ({exc})."
+            )
+
+
 def _append_row(path: Path, header_cols: list[str], row: dict) -> None:
     """Afegeix una fila a un CSV de dades, creant-lo amb capçalera si cal."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,6 +92,9 @@ def _row_label(row) -> str:
 _ELIGIBILITY_PATH = Path("data/eligibility.csv")
 _BLOCKED_SHIFTS_PATH = Path("data/blocked_shifts.csv")
 _REDUCTIONS_PATH = Path("data/reductions/assignments.csv")
+# Restriccions › Absències › Per dies concrets (el solver les tracta com a
+# absència de dia sencer).
+_DAY_UNAVAILABILITY_PATH = Path("data/weekday/unavailability.csv")
 _WD_CODES = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY",
              "SATURDAY", "SUNDAY"]
 
@@ -81,7 +110,8 @@ def _read_csv_or_empty(path: Path) -> pd.DataFrame:
 
 class _Rules:
     """Què pot fer cada facultatiu un dia concret (les regles del substitut
-    ràpid): no està absent, de guàrdia (tarda/nit) ni de postguàrdia,
+    ràpid): no està absent (també «per dies concrets»), de guàrdia
+    (tarda/nit), de reforç (tarda) ni de postguàrdia,
     treballa aquell dia de la setmana, no té el torn bloquejat, és elegible
     per a les activitats (allowed=0 l'exclou), el seu mode de presència ho
     permet i, els dies que una activitat va per roda amb integrants, n'és
@@ -143,8 +173,20 @@ class _Rules:
                 except ValueError:
                     continue
 
+        self.unav_days: set = set()
+        unavd = _read_csv_or_empty(_DAY_UNAVAILABILITY_PATH)
+        if not unavd.empty and {"professional_id", "day"}.issubset(unavd.columns):
+            self.unav_days = {
+                (str(r.professional_id).strip().upper(), str(r.day).strip()[:10])
+                for r in unavd.itertuples(index=False)
+            }
+
+        # Com al solver: la guàrdia bloqueja la tarda i la nit i l'endemà
+        # (postguàrdia); el reforç només bloqueja la tarda d'aquell dia.
+        from src.tools.apply_guards_to_calendar import normalize_guard_kind
         guardd = _read_csv_or_empty(guards_path)
         self.guard_days: set = set()
+        self.refuerzo_days: set = set()
         self.post_days: set = set()
         if not guardd.empty and {"day", "professional_id"}.issubset(guardd.columns):
             for r in guardd.itertuples(index=False):
@@ -152,6 +194,13 @@ class _Rules:
                 try:
                     gd = date.fromisoformat(str(r.day)[:10])
                 except ValueError:
+                    continue
+                try:
+                    kind = normalize_guard_kind(getattr(r, "guard_kind", "guardia"))
+                except ValueError:
+                    kind = "guardia"
+                if kind == "refuerzo":
+                    self.refuerzo_days.add((pid, gd.isoformat()))
                     continue
                 self.guard_days.add((pid, gd.isoformat()))
                 self.post_days.add((pid, (gd + timedelta(days=1)).isoformat()))
@@ -202,9 +251,11 @@ class _Rules:
         for (pid, s, e) in self.abs_ranges:
             if pid == p and s <= d <= e:
                 return True
-        if (p, day_iso) in self.post_days:
+        if (p, day_iso) in self.unav_days or (p, day_iso) in self.post_days:
             return True
         if (p, day_iso) in self.guard_days and franja in ("TARDA", "NIT"):
+            return True
+        if (p, day_iso) in self.refuerzo_days and franja == "TARDA":
             return True
         if self.shift_blocked(p, day_iso, franja):
             return True
@@ -299,20 +350,40 @@ def _cover_professional_cells(
             str(v).strip().upper() for v in rows.get("presentiality", pd.Series())
         }
         ym = str(day)[:7]
+        others = df.drop(index=idx_list)
+        others_prof = others["professional"].str.strip().str.upper()
         busy = set(
-            df.loc[
-                (df["day"] == day) & (df["franja"] == franja), "professional"
-            ].str.strip().str.upper()
+            others_prof[(others["day"] == day) & (others["franja"] == franja)]
         ) - {"", removed_u, UNCOVERED_PROFESSIONAL}
+        # Una presencial diürna: qui ja en té una aquell dia també està
+        # ocupat (com al solver, màx. una presencial per dia fora de la nit);
+        # només la pot fer com a doble feina, si ningú més està lliure.
+        if "PRESENCIAL" in pres_set and str(franja).strip().upper() != "NIT":
+            pres_col = others.get("presentiality", pd.Series("", index=others.index))
+            busy |= set(others_prof[
+                (others["day"] == day)
+                & (pres_col.fillna("").astype(str).str.strip().str.upper() == "PRESENCIAL")
+                & (others["franja"].fillna("").astype(str).str.strip().str.upper() != "NIT")
+            ]) - {"", removed_u, UNCOVERED_PROFESSIONAL}
+        # Qui ja ocupa una altra plaça d'aquesta activitat (doblada) no pot
+        # fer també aquesta, ni amb doble feina: són dues persones.
+        same_slot = set(others_prof[
+            (others["day"] == day) & (others["franja"] == franja)
+            & others["slot_id"].fillna("").astype(str).str.strip().str.upper().isin(slots)
+        ])
         def _best(allow_busy: bool):
             best = None
             for p in candidates:
                 pu = str(p).strip().upper()
-                if pu in ("", removed_u) or (pu in busy and not allow_busy):
+                if pu in ("", removed_u) or pu in same_slot:
+                    continue
+                if pu in busy and not allow_busy:
                     continue
                 if pu in rules.fallback_ids:
-                    # El comodí és l'últim recurs del SOLVER, no del substitut
-                    # ràpid (amb poca càrrega sempre sortiria el primer).
+                    # El comodí és l'últim recurs del SOLVER. Al substitut
+                    # ràpid no s'hi posa mai: si cap habitual no pot fer la
+                    # casella, queda SENSE COBRIR (en vermell) i l'usuari
+                    # decideix (amb poca càrrega, sortiria sempre el primer).
                     continue
                 if not rules.can_do(pu, day, franja, slots, pres_set):
                     continue
@@ -452,6 +523,7 @@ def _quick_add_absence(
                     "notes": notes,
                 },
             )
+            _refresh_operational_layer((d_ini, d_fi), absences_path, guards_path)
             df = _load_schedule()
             affected = 0
             covered = holes = 0
@@ -521,6 +593,9 @@ def _quick_add_guard(
                     "day": g_day.isoformat(), "professional_id": prof,
                     "guard_kind": "guardia", "notes": notes,
                 },
+            )
+            _refresh_operational_layer(
+                (g_day, g_day + timedelta(days=1)), absences_path, guards_path,
             )
             df = _load_schedule()
             covered = holes = 0

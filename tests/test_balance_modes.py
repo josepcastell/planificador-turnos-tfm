@@ -93,9 +93,11 @@ class TestWeeklyAutoTargets:
         assert sum(t_pres.values()) == 2   # 2 màquines PRES a la setmana
         assert sum(t_tot.values()) == 3    # 3 màquines en total
         # Absència tota la setmana → capacitat 0 → fora del repartiment.
+        # P1 sol no pot fer-ne 3: dilluns té A i B al mateix matí i la
+        # segona seria doble feina, així que la seva part és 2.
         common["absent_days_by_prof"] = {"P1": set(), "P2": {MON, TUE}}
         t2 = weekly_auto_targets("total", **common)
-        assert t2 == {("P1", "2026-W02"): 3}
+        assert t2 == {("P1", "2026-W02"): 2}
 
 
 class TestWeeklySoftTermsModes:

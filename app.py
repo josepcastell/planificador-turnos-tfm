@@ -373,6 +373,18 @@ if (
     session_identity_changed
     and not is_app_boot
     and _prev_loaded_str
+    and not section_name.strip()
+):
+    # Títol buidat: no és cap nom (abans creava i obria una sessió nova
+    # «Seccio»). Es torna al títol anterior.
+    st.session_state["_pending_section_name"] = infer_section_year_from_session_name(
+        previous_session_identity or ""
+    )[0]
+    st.rerun()
+if (
+    session_identity_changed
+    and not is_app_boot
+    and _prev_loaded_str
     and section_name.strip()
 ):
     _prev_dir = Path(_prev_loaded_str)
@@ -381,8 +393,15 @@ if (
     _prev_section = infer_section_year_from_session_name(
         previous_session_identity or ""
     )[0]
-    if _prev_dir.exists() and _prev_dir != default_session_dir:
-        if default_session_dir.exists():
+    # Es comparen els NOMS: a Windows dos camins que només difereixen en
+    # majúscules són iguals i un canvi «equip» → «Equip» no reanomenava (i
+    # acabava obrint una altra sessió).
+    _case_only = (
+        _prev_dir.name != default_session_dir.name
+        and _prev_dir.name.casefold() == default_session_dir.name.casefold()
+    )
+    if _prev_dir.exists() and _prev_dir.name != default_session_dir.name:
+        if default_session_dir.exists() and not _case_only:
             # toast (no error): sobreviu al st.rerun i l'usuari entén per
             # què el títol «rebota» al valor anterior.
             st.toast(
@@ -395,7 +414,18 @@ if (
         _meta = session_store.read_session_metadata(_prev_dir)
         _old_name = _prev_dir.name
         try:
-            _prev_dir.rename(default_session_dir)
+            if _case_only:
+                # En dos passos: Windows no reanomena directament a un nom
+                # que només canvia les majúscules del mateix directori.
+                _tmp_dir = _prev_dir.with_name(_prev_dir.name + ".reanomenant")
+                _prev_dir.rename(_tmp_dir)
+                try:
+                    _tmp_dir.rename(default_session_dir)
+                except OSError:
+                    _tmp_dir.rename(_prev_dir)
+                    raise
+            else:
+                _prev_dir.rename(default_session_dir)
         except OSError as _exc:
             # Fitxer obert a Excel / lock de sync: mai una pantalla vermella
             # per editar el títol — avisem i restaurem el nom anterior.

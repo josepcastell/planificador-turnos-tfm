@@ -67,7 +67,7 @@ class TestFallbackUsagePenalty:
         )
         assert _solve_value(model, total) == 1
 
-    def test_skips_review_slots(self):
+    def test_counts_review_slots_too(self):
         model = cp_model.CpModel()
         sk = ("2026-01-06", "MATI", "REVIEW_RM", "PRESENCIAL", "NORMAL", 1)
         x = {("TLD", sk): model.NewBoolVar("x_rev")}
@@ -75,8 +75,9 @@ class TestFallbackUsagePenalty:
         total = _add_fallback_usage_penalty(
             model, x, {"TLD"}, [sk], review_slots={"REVIEW_RM"}
         )
-        # L'slot de revisió no es compta (revisions són forçades per nom).
-        assert _solve_value(model, total) == 0
+        # Les revisions també compten: el comodí només en fa si cap
+        # habitual la pot fer (abans en rebia amb habituals lliures).
+        assert _solve_value(model, total) == 1
 
 
 # ─────────────────────── _add_comite_preferred_machine_terms ─────────────────

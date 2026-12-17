@@ -37,6 +37,10 @@ def read_table(path: Path, columns: list[str]) -> pd.DataFrame:
     if path.exists() and path.stat().st_size > 0:
         try:
             df = _read_csv_resilient(path)
+        except pd.errors.EmptyDataError:
+            # Sense capçalera ni dades (p. ex. un full buit desat amb Excel
+            # com a «CSV UTF-8»: només el BOM). No hi ha res a perdre: buida.
+            df = pd.DataFrame(columns=columns)
         except pd.errors.ParserError as e:
             raise TableFormatError(
                 f"El fitxer «{path}» està malmès i no es pot llegir ({e}). "

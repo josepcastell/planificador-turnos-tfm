@@ -57,5 +57,30 @@ def test_fixed_review_owner_is_not_put_on_post_guard_or_blocked_shift(tmp_path, 
     assert fa[fa["day"] == "2026-12-02"].empty, "FA treballa el dia de postguàrdia"
     assert fa[(fa["day"] == "2026-12-03") & (fa["franja"] == "MATI")].empty, "FA al matí bloquejat"
     rev = sched[sched["slot_id"] == "REV_A"].set_index("day")["professional"]
-    assert rev["2026-12-02"] != "FA" and rev["2026-12-03"] != "FA"
+    # Els dies que el titular no hi és, la fa un altre elegible (abans
+    # quedava SENSE COBRIR amb FB, FC i FD lliures).
+    assert rev["2026-12-02"] in {"FB", "FC", "FD"}
+    assert rev["2026-12-03"] in {"FB", "FC", "FD"}
     assert rev["2026-12-04"] == "FA"  # la resta de dies, el titular
+
+
+def test_fixed_review_is_uncovered_only_when_nobody_else_can(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAC3_SOLVER_MAX_SECONDS", "10")
+    case = make_case(tmp_path, {
+        "professionals.csv": "FA,FA,,,,0,\nFB,FB,,,,0,\nFC,FC,,,,0,\nNONE,Sin refuerzo,,,,0,\n",
+        "slot_catalog.csv": (
+            "TIPUS_A_1,1,0,,0,0,0,A,,,\n"
+            "REV_A,1,0,,0,1,0,A,,FA,\n"
+        ),
+        "weekday/weekly_slot_templates.csv": template_rows([
+            ("MATI", "TIPUS_A_1", "PRESENCIAL"),
+        ]),
+        # Guàrdia de FA dimarts 01/12 → postguàrdia dimecres 02/12.
+        "guards/assignments.csv": "2026-12-01,FA,guardia,\n",
+        # Ningú més pot fer la revisió.
+        "eligibility.csv": "FB,REV_A,0\nFC,REV_A,0\n",
+    })
+    sched, _ = run_case(case, 2026, 12, 12)
+    rev = sched[sched["slot_id"] == "REV_A"].set_index("day")["professional"]
+    assert rev["2026-12-02"] == "SENSE_COBRIR"
+    assert rev["2026-12-04"] == "FA"

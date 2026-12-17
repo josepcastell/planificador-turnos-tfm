@@ -174,3 +174,37 @@ class TestDailyPresCapNitException:
         for r in rows:
             model.Add(x[("P1", _make_slot_key(r))] == 1)
         assert _is_feasible(model)
+
+
+class TestNightFranjaCap:
+    """La nit té el mateix límit per franja que el matí i la tarda: una
+    persona no pot fer dues activitats de nit alhora (seria doble feina)."""
+
+    def _rows(self):
+        return [
+            _Row("2026-01-06", "NIT", "TIPUS_A_1", "NO_PRESENCIAL"),
+            _Row("2026-01-06", "NIT", "TIPUS_B_1", "NO_PRESENCIAL"),
+        ]
+
+    def test_two_night_activities_at_once_are_blocked(self):
+        model = cp_model.CpModel()
+        rows = self._rows()
+        x = _build_x(model, "P1", rows)
+        _add_daily_compat_constraints(
+            model, x, ["P1"], rows, ["2026-01-06"], review_slots=set(),
+            links_by_wf={},
+        )
+        for r in rows:
+            model.Add(x[("P1", _make_slot_key(r))] == 1)
+        assert not _is_feasible(model)
+
+    def test_with_overload_it_counts_as_double_shift(self):
+        model = cp_model.CpModel()
+        rows = self._rows()
+        x = _build_x(model, "P1", rows)
+        overload = {}
+        _add_daily_compat_constraints(
+            model, x, ["P1"], rows, ["2026-01-06"], review_slots=set(),
+            links_by_wf={}, overload=overload,
+        )
+        assert ("P1", "2026-01-06", "NIT") in overload

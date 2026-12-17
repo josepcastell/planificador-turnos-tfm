@@ -255,3 +255,74 @@ class TestWheelMembers:
         )
         assert (covered, holes) == (0, 1)
         assert df.at[0, "professional"] == UNCOVERED_PROFESSIONAL
+
+
+class TestSameRulesAsTheSolver:
+    """El substitut ràpid aplica les mateixes regles dures que el solver."""
+
+    def test_no_second_daytime_presential_while_someone_is_free(self, paths):
+        absences, guards, professionals = paths
+        # P2 (menys càrrega) ja fa una presencial a la tarda; P3 lliure.
+        df = _sched([
+            _row("2026-01-05", "MATI", "A", "P1"),
+            _row("2026-01-05", "TARDA", "B", "P2"),
+            _row("2026-01-06", "MATI", "A", "P3"),
+            _row("2026-01-07", "MATI", "A", "P3"),
+        ])
+        mask = (df["day"] == "2026-01-05") & (df["professional"] == "P1")
+        _cover_professional_cells(
+            df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
+        )
+        assert df.at[0, "professional"] == "P3"
+
+    def test_day_unavailability_is_respected(self, paths):
+        absences, guards, professionals = paths
+        (paths[0].parent / "data" / "weekday").mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{"professional_id": "P2", "day": "2026-01-12", "reason": ""}]).to_csv(
+            "data/weekday/unavailability.csv", index=False)
+        # P2 no hi és el 12 (Per dies concrets): ha d'anar a P3, amb doble feina.
+        df = _sched([
+            _row("2026-01-12", "MATI", "A", "P1"),
+            _row("2026-01-12", "MATI", "B", "P3", "NO_PRESENCIAL"),
+        ])
+        mask = (df["day"] == "2026-01-12") & (df["professional"] == "P1")
+        _cover_professional_cells(
+            df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
+        )
+        assert df.at[0, "professional"] == "P3"
+
+    def test_a_doubled_activity_never_gets_the_same_person_twice(self, paths):
+        absences, guards, professionals = paths
+        pd.DataFrame([{
+            "absence_type": "baixa", "professional_id": "P3",
+            "start_day": "2026-01-13", "end_day": "2026-01-13", "notes": "",
+        }]).to_csv(absences, index=False)
+        # Doblada amb P1 i P2; P3 de baixa: la plaça de P1 queda sense cobrir.
+        df = _sched([
+            _row("2026-01-13", "MATI", "B", "P1"),
+            _row("2026-01-13", "MATI", "B", "P2"),
+        ])
+        mask = (df["day"] == "2026-01-13") & (df["professional"] == "P1")
+        covered, holes, _ = _cover_professional_cells(
+            df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
+        )
+        assert (covered, holes) == (0, 1)
+        assert df.at[0, "professional"] == UNCOVERED_PROFESSIONAL
+
+    def test_a_reinforcement_only_blocks_that_afternoon(self, paths):
+        absences, guards, professionals = paths
+        pd.DataFrame([{
+            "day": "2026-01-06", "professional_id": "P3",
+            "guard_kind": "refuerzo", "notes": "",
+        }]).to_csv(guards, index=False)
+        # Reforç de P3 el 6: l'endemà (sense postguàrdia) pot cobrir.
+        df = _sched([
+            _row("2026-01-07", "MATI", "A", "P1"),
+            _row("2026-01-08", "MATI", "A", "P2"),
+            _row("2026-01-09", "MATI", "A", "P2"),
+        ])
+        mask = (df["day"] == "2026-01-07") & (df["professional"] == "P1")
+        _cover_professional_cells(
+            df, mask, "P1", ["P1", "P2", "P3"], absences, guards, professionals,
+        )
+        assert df.at[0, "professional"] == "P3"

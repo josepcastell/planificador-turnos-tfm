@@ -5,7 +5,7 @@ Public API:
 
 Helpers re-exported for tests:
     normalize_presentiality, normalize_work_mode, normalize_bool
-    _validate_preassignments, _stability_by_slot, _prepare_reductions_df,
+    _usable_preassignments, _stability_by_slot, _prepare_reductions_df,
 """
 
 from src.solver.constraints import _add_unavailability_constraints
@@ -18,7 +18,7 @@ from src.solver.normalize import (
 from src.solver.preprocessing import (
     _prepare_reductions_df,
     _stability_by_slot,
-    _validate_preassignments,
+    _usable_preassignments,
 )
 
 __all__ = [
@@ -29,5 +29,5 @@ __all__ = [
     "_add_unavailability_constraints",
     "_prepare_reductions_df",
     "_stability_by_slot",
-    "_validate_preassignments",
+    "_usable_preassignments",
 ]

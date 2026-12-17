@@ -8,7 +8,7 @@ from src.services.non_working_weekdays import (
 )
 from src.services.pres_weekdays import pres_weekday_days
 from src.solver import build_and_solve_demo
-from src.domain.constants import UNCOVERED_PROFESSIONAL, WEEKDAY_CODES
+from src.domain.constants import WEEKDAY_CODES
 import pandas as pd
 
 _WEEKDAY_CODE_BY_IDX = {idx: code for idx, code in enumerate(WEEKDAY_CODES)}
@@ -161,9 +161,9 @@ def _split_review_fixed(
 
     Les revisions amb assignee fix s'apliquen post-procés (fora del solver):
     així el solver no les veu i no esbiaixen els equilibris (presential_spread,
-    quotes setmanals…). El solver les ignora completament; s'afegeixen
-    directament al schedule final amb el facultatiu del catàleg si està
-    disponible aquell dia."""
+    quotes setmanals…). S'afegeixen directament al schedule final amb el
+    facultatiu del catàleg. Els dies que el titular no hi és, la revisió sí
+    que va al solver, que la dona a un altre elegible."""
     review_upper = {str(s).strip().upper() for s in (review_slots or ())}
     review_fixed = {
         sk.upper(): pid.upper()
@@ -283,14 +283,6 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
         common.get("slot_fixed_assignments") or {}, review_set,
     )
 
-    # Calendari per al solver: SENSE les files de slots de revisió amb
-    # assignee fix (s'afegeixen post-procés al schedule final).
-    calendar_for_solver = weekday["calendar_slots"]
-    if review_fixed and calendar_for_solver is not None and not calendar_for_solver.empty:
-        cal_slot_col = calendar_for_solver["slot_id"].fillna("").astype(str).str.strip().str.upper()
-        keep_mask = ~cal_slot_col.isin(review_fixed.keys())
-        calendar_for_solver = calendar_for_solver.loc[keep_mask].copy()
-
     # Indisponibilitats (incloses non_working_weekdays). Es calculen ABANS de
     # les màquines fixes perquè aquestes s'hi puguin saltar: l'absència preval.
     unavailability = weekday["unavailability"].copy()
@@ -307,6 +299,27 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
     )
     if not shift_unav.empty:
         unavailability = pd.concat([unavailability, shift_unav], ignore_index=True)
+
+    # Calendari per al solver: SENSE les files de revisió amb titular fix
+    # (s'afegeixen post-procés al schedule final), LLEVAT dels dies que el
+    # titular no hi és (absència, postguàrdia, torn bloquejat): aquelles les
+    # cobreix el solver amb un altre elegible i només queden SENSE COBRIR si
+    # ningú no la pot fer.
+    review_blocks = _review_assignee_blocks(unavailability, common.get("absences"))
+    calendar_for_solver = weekday["calendar_slots"]
+    owner_rows = pd.Series(False, index=getattr(calendar_for_solver, "index", None))
+    if review_fixed and calendar_for_solver is not None and not calendar_for_solver.empty:
+        owner_rows = pd.Series([
+            r.slot_id in review_fixed and not _review_assignee_blocked(
+                review_blocks, review_fixed[r.slot_id], str(r.day), r.franja, r.presentiality,
+            )
+            for r in calendar_for_solver.assign(
+                slot_id=calendar_for_solver["slot_id"].fillna("").astype(str).str.strip().str.upper(),
+                franja=calendar_for_solver.get("franja", ""),
+                presentiality=calendar_for_solver.get("presentiality", ""),
+            ).itertuples(index=False)
+        ], index=calendar_for_solver.index)
+        calendar_for_solver = calendar_for_solver.loc[~owner_rows].copy()
 
     # Dies/franges bloquejats (absències + indisponibilitats): les màquines
     # fixes NO es forcen aquells dies/franges — l'absència/indisponibilitat preval.
@@ -355,6 +368,7 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
     wheel_rows = expand_wheel_preassignments(
         calendar_for_solver, common["professionals"],
         _full_blocked, _wheel_blocked,
+        previous_schedule=common.get("previous_year_schedule"),
     )
     # Integrants de cada roda (DUR al solver): aquells dies, ningú de fora
     # de la roda pot fer l'activitat. Clau amb l'slot normalitzat (sk[2]).
@@ -395,9 +409,9 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
         common["professionals"], WEEKDAY_CODES_SET, days_in_week=5,
     )
 
-    review_for_solver = {
-        s for s in review_set if str(s).strip().upper() not in review_fixed
-    }
+    # Totes les revisions, també les fixes: els dies que el titular no hi és
+    # en surten files al solver i s'han de tractar com a revisió.
+    review_for_solver = set(review_set)
     # Activitats obligatòriament presencials, normalitzades igual que les
     # claus del solver (espais/guions → '_').
     from src.core.utils import normalize_slot as _norm_ap
@@ -475,32 +489,21 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
         stability_assignments=stability_assignments,
     )
 
-    # Post-procés: afegir al schedule les revisions amb assignee fix. Si el
-    # facultatiu no hi és (absència, indisponibilitat del dia, postguàrdia o
-    # torn bloquejat a la franja de la revisió), queda SENSE COBRIR (en
-    # vermell) perquè l'usuari ho vegi.
-    if review_fixed and weekday["calendar_slots"] is not None and not weekday["calendar_slots"].empty:
-        blocks = _review_assignee_blocks(unavailability, common.get("absences"))
+    # Post-procés: afegir al schedule les revisions amb assignee fix els dies
+    # que el titular hi és (la resta ja les ha cobert el solver).
+    if owner_rows.any():
         cal_full = weekday["calendar_slots"]
-        cal_slot_col = cal_full["slot_id"].fillna("").astype(str).str.strip().str.upper()
-        for slot_id, pid in review_fixed.items():
-            mask = cal_slot_col == slot_id
-            for _, cal_row in cal_full.loc[mask].iterrows():
-                day = str(cal_row.get("day", ""))
-                blocked = _review_assignee_blocked(
-                    blocks, pid, day,
-                    cal_row.get("franja", ""), cal_row.get("presentiality", ""),
-                )
-                prof = UNCOVERED_PROFESSIONAL if blocked else pid
-                schedule_rows.append([
-                    day,
-                    str(cal_row.get("franja", "") or ""),
-                    slot_id,
-                    prof,
-                    str(cal_row.get("presentiality", "") or ""),
-                    str(cal_row.get("work_mode", "") or ""),
-                    0,  # is_flipped: revisions fixes mai són flipades
-                ])
+        for _, cal_row in cal_full.loc[owner_rows].iterrows():
+            slot_id = str(cal_row.get("slot_id", "") or "").strip().upper()
+            schedule_rows.append([
+                str(cal_row.get("day", "")),
+                str(cal_row.get("franja", "") or ""),
+                slot_id,
+                review_fixed[slot_id],
+                str(cal_row.get("presentiality", "") or ""),
+                str(cal_row.get("work_mode", "") or ""),
+                0,  # is_flipped: revisions fixes mai són flipades
+            ])
 
     return {
         "ok": bool(schedule_rows),

@@ -265,8 +265,13 @@ def generate_weekday(
     force_rules_mode: str | None = None,
     schedule_out: str = "outputs/schedule_weekday.csv",
     metrics_out: str = "outputs/metrics_weekday.csv",
+    previous_year_schedule: str | None = None,
 ) -> None:
     common = load_common_data("data")
+    if previous_year_schedule:
+        # Calendari de l'any anterior: la roda hi continua (vegeu
+        # wheel_assignments._carry_offset).
+        common["previous_year_schedule"] = _read_csv_if_exists(Path(previous_year_schedule))
     if force_rules_mode is not None:
         # Passada BASE del flux de proposta: es generen les franges tal com
         # estan definides, amb les regles d'equilibri en el mode indicat
@@ -288,6 +293,13 @@ def generate_weekday(
     for month in range(start_month, end_month + 1):
         month_common = common.copy()
         weekday = filter_module_to_month(load_weekday_data("data/weekday", year=year), year, month)
+        _cal = weekday.get("calendar_slots")
+        if _cal is None or _cal.empty:
+            # Mes sense cap activitat (franges buides, o tot el mes festiu):
+            # és un mes buit vàlid. Abans avortava tot el trimestre amb
+            # «No s'ha pogut generar» i no s'escrivia cap mes.
+            print(f"MES_SENSE_ACTIVITATS\t{year}-{month:02d}")
+            continue
         if initial:
             # Calendari INICIAL: ignora totes les restriccions opcionals
             # (s'aplicaran al Regenerar).
@@ -414,6 +426,11 @@ def parse_args():
              "com a punt de partida (hints) i el MILLORA, en lloc de "
              "recomençar de zero. Útil per refinar amb clics repetits.",
     )
+    parser.add_argument(
+        "--previous-year-schedule", default=None,
+        help="Calendari de l'any anterior: les rodes hi continuen el torn "
+             "(sense, cada any comencen pel primer de la llista).",
+    )
     return parser.parse_args()
 
 
@@ -446,6 +463,7 @@ def _main() -> None:
             keep_restriction=None,
             warm_start=args.warm_start,
             force_rules_mode="none",
+            previous_year_schedule=args.previous_year_schedule,
         )
         print("[Proposta] Passada 2/2: PROPOSTA amb regles d'equilibri (mode "
               f"{_rules_mode}), canvis mínims sobre la base")
@@ -457,6 +475,7 @@ def _main() -> None:
             warm_start=False,
             schedule_out="outputs/schedule_weekday_proposta.csv",
             metrics_out="outputs/metrics_weekday_proposta.csv",
+            previous_year_schedule=args.previous_year_schedule,
         )
         print("[Proposta] Llesta: revisa i accepta els canvis a la pestanya Calendari.")
     else:
@@ -471,6 +490,7 @@ def _main() -> None:
             initial=args.initial,
             keep_restriction=args.keep_restriction,
             warm_start=args.warm_start,
+            previous_year_schedule=args.previous_year_schedule,
         )
 
 

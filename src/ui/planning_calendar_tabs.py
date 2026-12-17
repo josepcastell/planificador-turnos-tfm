@@ -99,6 +99,13 @@ def _notify_presencial_flips(container) -> None:
     )
 
 
+def _previous_year_schedule(session_dir: Path, year: int) -> Path | None:
+    """Calendari de l'any anterior desat a la sessió (les rodes hi
+    continuen el torn), si n'hi ha."""
+    path = Path(session_dir) / "outputs" / f"schedule_weekday_{year - 1}.csv"
+    return path if path.exists() and path.stat().st_size > 0 else None
+
+
 def rerender_pdf_after_edit(
     before: pd.DataFrame | None,
     professionals_path: Path,
@@ -145,6 +152,19 @@ def _notify_uncovered(container) -> None:
         f"🔴 {len(holes)} activitat(s) SENSE COBRIR: ningú no la pot fer, ni "
         "tan sols amb doble feina. Surten en vermell al calendari, al PDF i "
         f"a l'Excel (potser cal tancar aquestes activitats aquells dies):\n{detall}"
+    )
+
+
+def _notify_empty_months(container) -> None:
+    """Avisa dels mesos de l'àmbit que no tenen cap activitat a les franges
+    (s'han deixat buits; la resta de mesos s'ha generat igualment)."""
+    months = [m for (m,) in _collect_tagged_lines("MES_SENSE_ACTIVITATS", 1)]
+    if not months:
+        return
+    ctx = container if container is not None else st
+    ctx.warning(
+        f"⚠️ Sense cap activitat a les franges: {', '.join(months)}. Aquests "
+        "mesos han quedat buits; reviseu les franges i els festius."
     )
 
 
@@ -290,6 +310,7 @@ def run_weekday_regenerate(
             stability_from=stability_path if stability_path.exists() else None,
             keep_restriction=keep_restriction,
             max_seconds=st.session_state.get("solver_max_seconds", 180),
+            previous_year_schedule=_previous_year_schedule(session_dir, year),
             warm_start=st.session_state.get("solver_warm_start", False),
         ),
     ]
@@ -313,6 +334,7 @@ def run_weekday_regenerate(
             )
         _notify_guard_absence_conflicts(container)
         _notify_presencial_flips(container)
+        _notify_empty_months(container)
         _notify_double_shifts(container)
         _notify_uncovered(container)
         # Genera el PDF (subdir entre_setmana, l'únic que utilitzem).
@@ -627,7 +649,7 @@ def render_weekday_planning_tab(
             year, selected_months, container=gen_progress_box,
         )
         src_dir = pdf_output_dir / "entre_setmana"
-        copied = []
+        copied, not_saved = [], []
         for _m in selected_months:
             _src = src_dir / f"general_calendar_{year}_{_m:02d}.pdf"
             if _src.exists() and _src.stat().st_size > 0:
@@ -636,14 +658,25 @@ def render_weekday_planning_tab(
                 # anys i, sense ell, l'octubre del 2027 sobreescriuria el
                 # del 2026 a la carpeta de destí.
                 _dest = f"calendari {_name} {year}.pdf" if _name else _src.name
-                shutil.copyfile(_src, pdf_save_dir / _dest)
-                copied.append(_dest)
+                try:
+                    shutil.copyfile(_src, pdf_save_dir / _dest)
+                    copied.append(_dest)
+                except OSError:
+                    # Típicament el PDF de destí és obert (Acrobat el bloqueja
+                    # a Windows) o és de només lectura: avisem i seguim.
+                    not_saved.append(_dest)
+        if not_saved:
+            st.error(
+                "No s'ha pogut desar " + ", ".join(f"«{n}»" for n in not_saved)
+                + f" a {pdf_save_dir}. Si el teniu obert (p. ex. a l'Acrobat), "
+                "tanqueu-lo i torneu a prémer «Desar PDF»."
+            )
         if copied:
             st.toast(
                 f"PDF desat a {pdf_save_dir} ({len(copied)} mes/os)",
                 icon="✅",
             )
-        else:
+        elif not not_saved:
             code = run_and_store(
                 "Desar PDF",
                 general_pdf_export_steps(
@@ -730,6 +763,7 @@ def render_weekday_planning_tab(
                 initial=True,  # IGNORA restriccions opcionals (Mètriques).
                 max_seconds=st.session_state.get("solver_max_seconds", 180),
                 warm_start=st.session_state.get("solver_warm_start", False),
+                previous_year_schedule=_previous_year_schedule(session_dir, year),
             ),
         ]
         code = run_and_store(
@@ -751,6 +785,7 @@ def render_weekday_planning_tab(
             st.session_state.pop("weekday_reajust_report", None)
             _notify_guard_absence_conflicts(gen_progress_box)
             _notify_presencial_flips(gen_progress_box)
+            _notify_empty_months(gen_notices_box)
             _notify_double_shifts(gen_notices_box)
             _notify_uncovered(gen_notices_box)
             # Genera el PDF perquè es vegi directament a l'app

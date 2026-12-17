@@ -8,9 +8,11 @@ from src.solver.normalize import _norm_set
 
 
 def _add_fallback_usage_penalty(model, x, fallback_professionals, slot_keys, review_slots):
-    """Soft: penalitza cada assignació de màquina al comodí (TLD/fallback).
-    Així el sobrant l'absorbeixen primer els facultatius regulars i el
-    comodí queda com a últim recurs. No es prohibeix (cobertura dura)."""
+    """Soft: penalitza cada assignació al comodí (TLD/fallback), revisions
+    incloses. Així el sobrant l'absorbeixen primer els facultatius regulars
+    i el comodí queda com a últim recurs. No es prohibeix (cobertura dura).
+    `review_slots` es conserva per compatibilitat: abans les revisions no
+    comptaven i el comodí en rebia amb regulars lliures."""
     fb = set(fallback_professionals or ())
     if not fb:
         zero = model.NewIntVar(0, 1, "total_tld_usage")
@@ -18,7 +20,7 @@ def _add_fallback_usage_penalty(model, x, fallback_professionals, slot_keys, rev
         return zero
     eligible_sk = [
         sk for sk in slot_keys
-        if sk[2] not in review_slots and str(sk[2]).upper() not in GUARDS_RESERVED_SLOT_IDS
+        if str(sk[2]).upper() not in GUARDS_RESERVED_SLOT_IDS
     ]
     terms = [x[p, sk] for p in fb for sk in eligible_sk if (p, sk) in x]
     total = model.NewIntVar(0, max(1, len(terms)), "total_tld_usage")

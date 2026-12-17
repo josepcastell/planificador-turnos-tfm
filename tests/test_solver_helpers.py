@@ -5,32 +5,51 @@ import pytest
 from ortools.sat.python import cp_model
 from src.solver import (
     _add_unavailability_constraints,
-    _validate_preassignments,
+    _usable_preassignments,
     _stability_by_slot,
     _prepare_reductions_df,
 )
 from src.solver.objectives_balance import _apportion_by_capacity
+from src.solver.preprocessing import _add_missing_slots_from_preassignments
 from src.solver.normalize import _norm_set
 
 
-class TestValidatePreassignments:
+class TestUsablePreassignments:
     def test_empty_df_passes(self):
-        _validate_preassignments(pd.DataFrame(), ["P1", "P2"], [])
+        df, warnings = _usable_preassignments(pd.DataFrame(), ["P1", "P2"], [])
+        assert df.empty and warnings == []
 
     def test_raises_on_missing_columns(self):
         df = pd.DataFrame({"professional_id": ["P1"], "day": ["2026-01-01"]})
         with pytest.raises(ValueError, match="missing required columns"):
-            _validate_preassignments(df, ["P1"], [])
+            _usable_preassignments(df, ["P1"], [])
 
-    def test_raises_on_unknown_professional(self):
+    def test_unknown_professional_is_dropped_with_a_warning(self):
+        # Sessions antigues: abans aturava tota la generació (ValueError).
         df = pd.DataFrame({
             "professional_id": ["DESCONEGUT"],
             "day": ["2026-01-01"],
             "slot_id": ["RM_A"],
             "fixed": [1],
         })
-        with pytest.raises(ValueError, match="DESCONEGUT"):
-            _validate_preassignments(df, ["P1", "P2"], [])
+        kept, warnings = _usable_preassignments(df, ["P1", "P2"], [])
+        assert kept.empty
+        assert len(warnings) == 1 and "DESCONEGUT" in warnings[0]
+
+    def test_blocked_shift_is_dropped_with_a_warning(self):
+        sk = ("2026-12-14", "MATI", "TIPUS_A_1", "PRESENCIAL", "NORMAL", 1)
+        df = pd.DataFrame({
+            "professional_id": ["FA"], "day": ["2026-12-14"], "franja": ["MATI"],
+            "slot_id": ["TIPUS_A_1"], "presentiality": ["PRESENCIAL"],
+            "work_mode": ["NORMAL"], "fixed": [1],
+        })
+        unav = pd.DataFrame({
+            "professional_id": ["FA"], "day": ["2026-12-14"], "franja": ["MATI"],
+            "presentiality": [""], "reason": ["blocked_shift"],
+        })
+        kept, warnings = _usable_preassignments(df, ["FA"], [sk], unavailability_df=unav)
+        assert kept.empty
+        assert "no està disponible" in warnings[0]
 
     def test_non_fixed_rows_ignored(self):
         df = pd.DataFrame({
@@ -40,7 +59,40 @@ class TestValidatePreassignments:
             "fixed": [0],
         })
         # fixed=0 → no valida professional ni slot
-        _validate_preassignments(df, ["P1"], [])
+        kept, warnings = _usable_preassignments(df, ["P1"], [])
+        assert len(kept) == 1 and warnings == []
+
+
+class TestMissingSlotsFromPreassignments:
+    def _pre(self, day, slot):
+        return pd.DataFrame({
+            "professional_id": ["FA"], "day": [day], "franja": ["MATI"],
+            "slot_id": [slot], "presentiality": ["PRESENCIAL"],
+            "work_mode": ["NORMAL"], "fixed": [1],
+        })
+
+    def _slots(self):
+        return pd.DataFrame({
+            "day": ["2026-12-07"], "franja": ["MATI"], "slot_id": ["TIPUS_A_1"],
+            "presentiality": ["PRESENCIAL"], "work_mode": ["NORMAL"], "position": [1],
+        })
+
+    def test_no_activity_on_a_day_without_calendar(self):
+        # Dia marcat festiu després de fer la preassignació: no té franges.
+        out = _add_missing_slots_from_preassignments(
+            self._slots(), self._pre("2026-12-08", "TIPUS_A_1"))
+        assert list(out["day"]) == ["2026-12-07"]
+
+    def test_an_activity_removed_from_that_day_does_not_come_back(self):
+        out = _add_missing_slots_from_preassignments(
+            self._slots(), self._pre("2026-12-07", "TIPUS_Z_9"))
+        assert list(out["slot_id"]) == ["TIPUS_A_1"]
+
+    def test_another_position_of_that_days_activity_is_added(self):
+        pre = self._pre("2026-12-07", "TIPUS_A_1")
+        pre["franja"] = "TARDA"
+        out = _add_missing_slots_from_preassignments(self._slots(), pre)
+        assert sorted(out["franja"]) == ["MATI", "TARDA"]
 
 
 class TestStabilityBySlot:

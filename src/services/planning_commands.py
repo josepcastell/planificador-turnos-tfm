@@ -79,6 +79,7 @@ def weekday_planning_step(
     keep_restriction: str | None = None,
     max_seconds: int | None = None,
     warm_start: bool = False,
+    previous_year_schedule: Path | None = None,
 ) -> list[str]:
     """Generació del planning d'entre setmana per a un rang de mesos.
     Si es passa `stability_from`, el solver minimitza canvis respecte
@@ -106,6 +107,8 @@ def weekday_planning_step(
         args.extend(["--max-seconds", max_seconds])
     if warm_start:
         args.append("--warm-start")
+    if previous_year_schedule is not None:
+        args.extend(["--previous-year-schedule", previous_year_schedule])
     return _py(*args)
 
 

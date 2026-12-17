@@ -4,6 +4,10 @@ L'usuari tria una activitat i (opcionalment) l'ordre de participants; cada
 ocurrència (dia en què l'activitat existeix al calendari) va al següent de
 la llista. L'índex del torn s'ancora a les ocurrències de TOT L'ANY, així
 la roda continua entre mesos i regenerar dona sempre el mateix resultat.
+Entre anys també continua: si es coneix el calendari de l'any anterior, el
+primer torn és del següent de qui va fer-ne l'última ocurrència (abans
+cada 1 de gener tornava a començar pel primer de la llista i algú
+repetia).
 Si al participant que li toca està absent aquell dia, o ja li toca una
 altra roda aquell dia, se salta al següent (perd el torn). Abans no es
 mirava la segona: dues rodes del mateix dia amb el mateix ordre volien
@@ -95,10 +99,46 @@ def _year_calendar(cal: pd.DataFrame, year_calendar_path) -> pd.DataFrame:
     return cal[["day", "slot_id", "_slot", "_day"]]
 
 
-def _wheels_with_days(wheel: pd.DataFrame, ycal: pd.DataFrame, professionals_df):
+def _previous_with_keys(previous_schedule) -> pd.DataFrame | None:
+    """Calendari de l'any anterior amb claus normalitzades (dia ISO, slot i
+    facultatiu en majúscules)."""
+    if previous_schedule is None or previous_schedule.empty or not {
+        "day", "slot_id", "professional",
+    }.issubset(previous_schedule.columns):
+        return None
+    out = pd.DataFrame({
+        "_day": pd.to_datetime(previous_schedule["day"], errors="coerce").dt.strftime("%Y-%m-%d"),
+        "_slot": previous_schedule["slot_id"].fillna("").astype(str).str.strip().str.upper(),
+        "_prof": previous_schedule["professional"].fillna("").astype(str).str.strip().str.upper(),
+    })
+    return out.dropna(subset=["_day"])
+
+
+def _carry_offset(order: list[str], sid: str, keep_day, previous, before_day) -> int:
+    """Posició de la llista per on continua la roda: la següent de qui va
+    fer l'última ocurrència abans de `before_day` (si aquell dia no la va
+    fer cap integrant —un canvi a mà, SENSE COBRIR—, es mira l'anterior).
+    Sense calendari anterior, 0: comença pel primer."""
+    if previous is None or not before_day:
+        return 0
+    rows = previous[(previous["_slot"] == sid) & (previous["_day"] < before_day)]
+    for day in sorted(rows["_day"].unique(), reverse=True):
+        if not keep_day(day):
+            continue
+        who = [p for p in rows.loc[rows["_day"] == day, "_prof"] if p in order]
+        if who:
+            return order.index(who[0]) + 1
+    return 0
+
+
+def _wheels_with_days(wheel: pd.DataFrame, ycal: pd.DataFrame, professionals_df,
+                      previous_schedule=None):
     """[(slot_id, integrants en ordre, llista explícita?, dies de l'any en
-    què gira)]. Sense llista vàlida, gira entre tots els facultatius
-    regulars (i llavors no restringeix qui hi pot anar)."""
+    què gira, posició inicial del torn)]. Sense llista vàlida, gira entre
+    tots els facultatius regulars (i llavors no restringeix qui hi pot
+    anar). La posició inicial continua la roda de l'any anterior si se'n
+    dona el calendari (`previous_schedule`)."""
+    previous = _previous_with_keys(previous_schedule)
     valid = set(_regular_professionals(professionals_df))
     default_order = _regular_professionals(professionals_df)
     # Dies amb fila ESPECÍFICA per slot (la genèrica els ha de saltar).
@@ -116,17 +156,23 @@ def _wheels_with_days(wheel: pd.DataFrame, ycal: pd.DataFrame, professionals_df)
         order = order or default_order
         if not order:
             continue
-        occ_days = sorted(ycal.loc[ycal["_slot"] == w.slot_id, "_day"].unique())
         if w.weekday_name:
             # Roda d'un dia concret: torn propi sobre les ocurrències
             # d'AQUELL dia de la setmana.
-            occ_days = [d for d in occ_days if _wd_of(d) == w.weekday_name]
+            def keep_day(d, wd=w.weekday_name):
+                return _wd_of(d) == wd
         else:
             # Roda genèrica: salta els dies coberts per una fila específica.
-            spec = specific_days.get(w.slot_id, set())
-            if spec:
-                occ_days = [d for d in occ_days if _wd_of(d) not in spec]
-        out.append((w.slot_id, order, explicit, occ_days))
+            def keep_day(d, spec=frozenset(specific_days.get(w.slot_id, set()))):
+                return _wd_of(d) not in spec
+        occ_days = [
+            d for d in sorted(ycal.loc[ycal["_slot"] == w.slot_id, "_day"].unique())
+            if keep_day(d)
+        ]
+        offset = _carry_offset(
+            order, w.slot_id, keep_day, previous, occ_days[0] if occ_days else None,
+        )
+        out.append((w.slot_id, order, explicit, occ_days, offset))
     return out
 
 
@@ -138,10 +184,12 @@ def expand_wheel_preassignments(
     year_calendar_path: Path | str = "data/weekday/calendar_slots.csv",
     wheel_path: Path = WHEEL_PATH,
     slot_blocked=None,
+    previous_schedule: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Files de preassignació (fixed=1, source='wheel') per al mes.
     `slot_blocked`: {(facultatiu, dia, ACTIVITAT)} que no la pot fer aquell
-    dia (excepcions d'elegibilitat per dia): el torn passa al següent."""
+    dia (excepcions d'elegibilitat per dia): el torn passa al següent.
+    `previous_schedule`: calendari de l'any anterior; la roda hi continua."""
     cols = ["professional_id", "day", "slot_id", "franja", "presentiality",
             "work_mode", "fixed", "source"]
     wheel = load_wheel(wheel_path)
@@ -162,7 +210,9 @@ def expand_wheel_preassignments(
     # dues presencials el mateix dia: si una roda anterior ja l'ha triada,
     # aquesta passa al següent de la seva llista.
     taken: dict[str, list] = {}
-    for sid, order, _explicit, occ_days in _wheels_with_days(wheel, ycal, professionals_df):
+    for sid, order, _explicit, occ_days, offset in _wheels_with_days(
+        wheel, ycal, professionals_df, previous_schedule,
+    ):
         for idx, day in enumerate(occ_days):
             if day not in month_days:
                 continue
@@ -180,7 +230,7 @@ def expand_wheel_preassignments(
             )
             chosen = None
             for k in range(len(order)):
-                cand = order[(idx + k) % len(order)]
+                cand = order[(offset + idx + k) % len(order)]
                 if (cand, day) in full_blocked:
                     continue
                 if any((cand, day, fr) in franja_blocked for fr in franges):
@@ -236,7 +286,9 @@ def wheel_members_by_day_slot(
     cal = _with_keys(month_calendar_slots)
     ycal = _year_calendar(cal, year_calendar_path)
     out: dict = {}
-    for sid, order, explicit, occ_days in _wheels_with_days(wheel, ycal, professionals_df):
+    for sid, order, explicit, occ_days, _offset in _wheels_with_days(
+        wheel, ycal, professionals_df,
+    ):
         if not explicit:
             continue
         slot_days = set(cal.loc[cal["_slot"] == sid, "_day"])

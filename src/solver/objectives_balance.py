@@ -38,6 +38,70 @@ def _apportion_by_capacity(total, actius, capacity_pct):
     return target
 
 
+def _apportion_capped(total, capacity, limit):
+    """Com `_apportion_by_capacity`, però ningú rep més del que pot fer
+    (`limit[p]`): la part que no pot fer passa a la resta, en proporció a
+    la jornada. Si la càrrega supera el que poden fer entre tots, el
+    sobrant no va a ningú (el cobreix el comodí). Retorna {p: int} només
+    per als que poden fer alguna cosa."""
+    out = {p: 0 for p in capacity if limit.get(p, 0) > 0}
+    free = set(out)
+    remaining = min(total, sum(limit[p] for p in free))
+    while remaining > 0 and free:
+        share = _apportion_by_capacity(remaining, sorted(free), capacity)
+        if not share:
+            break
+        full = {p for p in free if share[p] > limit[p]}
+        if not full:
+            for p in free:
+                out[p] = share[p]
+            break
+        for p in full:
+            out[p] = limit[p]
+            remaining -= limit[p]
+        free -= full
+    return out
+
+
+def _share_bands(total, capacity, limit=None):
+    """Part justa de cadascú com a franja entera (mínim, màxim): la part
+    exacta (proporcional a la jornada, sense passar del que pot fer —
+    `limit`—; el que no hi cap queda per al comodí) arrodonida avall i
+    amunt. Amb una part entera, mínim = màxim.
+
+    Per als objectius del tram 1 (setmanals i mensuals). Amb una quota
+    entera exacta, el residu de l'arrodoniment anava SEMPRE al primer per
+    ordre alfabètic i setmana rere setmana el mateix facultatiu feia una
+    activitat de més (amb dos i una activitat al dia, 13 contra 9 al mes);
+    l'equitat del tram 3 no ho podia desfer perquè té menys prioritat.
+    Amb la franja, qui fa la de més ho decideixen la roda i l'equitat."""
+    import math
+    lim = limit if limit is not None else {}
+    free = {
+        p for p in capacity
+        if capacity.get(p, 0) > 0 and (limit is None or lim.get(p, 0) > 0)
+    }
+    remaining = total if limit is None else min(total, sum(lim[p] for p in free))
+    share: dict = {p: 0.0 for p in free}
+    while free and remaining > 0:
+        tot_cap = sum(capacity[p] for p in free)
+        full = {
+            p for p in free
+            if limit is not None and remaining * capacity[p] / tot_cap > lim[p] + 1e-9
+        }
+        if not full:
+            for p in free:
+                share[p] = remaining * capacity[p] / tot_cap
+            break
+        for p in full:
+            share[p] = float(lim[p])
+            remaining -= lim[p]
+        free -= full
+    return {
+        p: (math.floor(s + 1e-9), math.ceil(s - 1e-9)) for p, s in share.items()
+    }
+
+
 def _cumulative_targets(total_acum, actius, capacity_pct, prior_targets, month_targets):
     """Target ACUMULAT per facultatiu. Amb `prior_targets` (quotes justes
     dels mesos anteriors, cadascuna amb la capacitat del seu mes): la seva
@@ -56,7 +120,7 @@ def _add_count_balance(model, x, active_professionals, professionals, slot_keys,
                        prior_counts=None, presentiality_filter="PRESENCIAL",
                        name_prefix="pres", exclude_work_modes=(),
                        extra_terms_by_prof=None, review_slots=None,
-                       prior_targets=None):
+                       prior_targets=None, limit_by_prof=None):
     """Helper genèric d'equilibri sobre slots d'una presentialitat concreta.
     Comparteix la lògica entre PRESENCIAL i NO_PRESENCIAL:
       · Col·lapsa parells vinculats (OR per (dia, parell-canònic, work_mode,
@@ -131,7 +195,18 @@ def _add_count_balance(model, x, active_professionals, professionals, slot_keys,
         presential_counts[p] = var
 
     actius = list(active_professionals)
-    target_p = _apportion_by_capacity(target_base, actius, average_capacity_pct)
+    if limit_by_prof is None:
+        target_p = _apportion_by_capacity(target_base, actius, average_capacity_pct)
+    else:
+        # Ningú rep una part que no pot fer (p. ex. qui té una màquina fixa
+        # no presencial cada matí): la passa als altres. Si no, la seva
+        # desviació impossible fixava el màxim i al solver li era igual com
+        # repartia els presencials entre la resta.
+        target_p = _apportion_capped(
+            target_base,
+            {p: average_capacity_pct.get(p, 100) for p in actius},
+            limit_by_prof,
+        )
 
     devs = {}
     for p in actius:
@@ -213,7 +288,8 @@ def _add_presentiality_balance(model, x, active_professionals, professionals, sl
                                slot_rows, average_capacity_pct, pres_flip=None,
                                flippable_keys=None, slot_links=None,
                                prior_presential_counts=None, review_slots=None,
-                               np_flip=None, prior_presential_targets=None):
+                               np_flip=None, prior_presential_targets=None,
+                               limit_by_prof=None):
     """Equilibri de PRESENCIALITATS per facultatiu actiu. Vegeu
     `_add_count_balance` per al detall. Inclou els flips de les DUES
     direccions perquè muten el schedule final i el comptador de l'equitat
@@ -250,6 +326,7 @@ def _add_presentiality_balance(model, x, active_professionals, professionals, sl
         extra_terms_by_prof=extra,
         review_slots=review_slots,
         prior_targets=prior_presential_targets,
+        limit_by_prof=limit_by_prof,
     )
 
 

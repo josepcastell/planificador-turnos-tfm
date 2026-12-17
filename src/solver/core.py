@@ -63,7 +63,7 @@ from src.solver.preprocessing import (
     _add_missing_slots_from_preassignments,
     _prepare_reductions_df,
     _stability_by_slot,
-    _validate_preassignments,
+    _usable_preassignments,
     expand_comite_to_days,
 )
 
@@ -130,6 +130,10 @@ def _classify_unavailable_days(unavailability_df, professionals):
     if unavailability_df is None or unavailability_df.empty:
         return absent, guard_prof_days
     has_reason = "reason" in unavailability_df.columns
+    # Franges bloquejades (per a totes les presencialitats) de cada dia: si
+    # les tres hi són, el dia és buit del tot. Així entra la postguàrdia,
+    # que la capa d'indisponibilitats escriu com a MATI + TARDA + NIT.
+    franges_blocked: dict = {}
     for row in unavailability_df.itertuples(index=False):
         pid = row.professional_id
         if pid not in absent:
@@ -145,8 +149,14 @@ def _classify_unavailable_days(unavailability_df, professionals):
         # els bloquejos de DIA SENCER (franja buida) són absències reals.
         franja_val = str(getattr(row, "franja", "") or "").strip().upper()
         if franja_val not in {"", "NAN", "NONE"}:
+            pres_val = str(getattr(row, "presentiality", "") or "").strip().upper()
+            if pres_val in {"", "NAN", "NONE"}:
+                fr_set = franges_blocked.setdefault((pid, day), set())
+                fr_set.add(franja_val)
+                if {"MATI", "TARDA", "NIT"} <= fr_set:
+                    absent[pid].add(day)
             continue
-        absent[pid].add(day)  # absència / postguàrdia → dia sencer no disponible
+        absent[pid].add(day)  # absència → dia sencer no disponible
     return absent, guard_prof_days
 
 
@@ -333,7 +343,7 @@ def _availability_deficits(
     una oferta OPTIMISTA, amb les mateixes regles que
     `_add_daily_compat_constraints`:
 
-      · per franja (matí/tarda): 1 activitat per persona;
+      · per franja (matí/tarda/nit): 1 activitat per persona;
       · per dia: 1 activitat PRESENCIAL per persona (la nit no hi compta);
       · un bloc vinculat compta com una activitat; les revisions i les
         posicions opcionals del doblatge condicional no compten.
@@ -390,9 +400,15 @@ def _availability_deficits(
         ]
         # Candidats (dèficit, etiqueta, activitats, no disponibles); el
         # primer és el límit diari de presencials.
-        fora_dia = [p for p in reals if "ALL" in blocked.get((p, day), set())]
+        # Fora del dia: dia sencer o matí i tarda bloquejats (postguàrdia):
+        # no poden fer cap presencial diürna.
+        fora_dia = [
+            p for p in reals
+            if blocked.get((p, day), set()) & {"ALL"}
+            or {"MATI", "TARDA"} <= blocked.get((p, day), set())
+        ]
         candidates = [[0, "presencials", [], fora_dia]]
-        for fr in ("MATI", "TARDA"):
+        for fr in ("MATI", "TARDA", "NIT"):
             blocks = _slot_groups_from_pairs(
                 _links_for_daykey(links_by_wf, WEEKDAY_CODES[wd_idx], fr)
             )
@@ -400,7 +416,8 @@ def _availability_deficits(
                 [sk for sk in keys if str(sk[1]).strip().upper() == fr], blocks,
             )
             pres_units = [u for u in units if _is_presential_unit(u)]
-            candidates[0][2].extend(pres_units)
+            if fr != "NIT":  # la nit no compta al límit diari de presencials
+                candidates[0][2].extend(pres_units)
             fora = [p for p in reals if blocked.get((p, day), set()) & {"ALL", fr}]
             # Un comodí NP-only absorbeix les NP de la franja.
             candidates.append([0, fr.title(), pres_units if comodins else units, fora])
@@ -460,10 +477,14 @@ def _infeasibility_message(solver, assume_names) -> str:
             "xoquen amb indisponibilitats."
         )
     else:
+        # La falta de gent, les absències, el mode de presència i les
+        # exclusions ja no poden fer-lo infactible (l'activitat queda SENSE
+        # COBRIR): el que queda són límits durs com el de peonades.
         parts.append(
-            "Model infactible per una restricció DURA: cobertura de les "
-            "franges, absències/guàrdies/indisponibilitats, mode de "
-            "presència d'algun facultatiu, o el comodí amb allowed=0."
+            "Model infactible per un límit dur (p. ex. el màxim de peonades "
+            "del mes) que xoca amb les preassignacions o els canvis "
+            "manuals. No és per falta de facultatius: aquelles activitats "
+            "sortirien SENSE COBRIR."
         )
     return "\n".join(parts)
 
@@ -519,8 +540,12 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     keys_by_day: dict[str, list] = {}
     for sk in slot_keys:
         keys_by_day.setdefault(sk[0], []).append(sk)
-    _validate_preassignments(preassignments_df, professionals, slot_keys,
-                             unavailability_df=unavailability_df)
+    preassignments_df, _pre_warnings = _usable_preassignments(
+        preassignments_df, professionals, slot_keys,
+        unavailability_df=unavailability_df,
+    )
+    for _w in _pre_warnings:
+        print(f"AVÍS: preassignació fixa descartada — {_w}")
     stable_assignment_by_slot = _stability_by_slot(stability_assignments, professionals, slot_keys)
 
     working_map = {str(row.day): int(row.is_working_day) for row in day_info_df.itertuples(index=False)}
@@ -646,11 +671,19 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         sk for sk in {sk for sp in machine_specs.values() for sk in sp[3]}
         if sk not in fixed_slot_keys
     )
+    # Cap flip NP→PRES on el facultatiu ha de fer NP: els seus dies només
+    # no presencials i el matí de guàrdia (teletreball). Si no, una NP
+    # comptada com a presencial esquivava aquestes preferències sense cost.
+    _np_only_days = data.get("no_pres_weekday_map") or {}
     pres_flip: dict = {}
     for p in professionals:
         if p == "NONE" or presence_mode_by_prof.get(p) == "NO_PRESENCIAL":
             continue
         for sk in flippable_keys:
+            if str(sk[0]) in _np_only_days.get(p, ()):
+                continue
+            if (p, str(sk[0])) in guard_prof_days and str(sk[1]).upper() == "MATI":
+                continue
             if (p, sk) in x:
                 day, franja, slot_id, presentiality, work_mode, position = sk
                 name = (
@@ -800,22 +833,38 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
                    or "personalitzat") if planning_rules is not None else "personalitzat"
     _weekly_pres_targets = None
     _flip_periods, _flip_period_map = unique_weeks, week_map
+    # Què pot fer cadascú (exclusions i presence_mode): els targets
+    # automàtics no donen a ningú feina que no pot fer — si no, la seva part
+    # se l'emportava el comodí en lloc d'un company lliure.
+    from src.solver.objectives_targets import _day_unit_limit, make_can_do
+    _can_do = make_can_do(
+        eligibility_df, presence_mode_by_prof,
+        wheel_members=data.get("wheel_members"),
+        fixed_preassignments=preassignments_df,
+    )
     if _rules_mode == "presencial":
         from src.solver.objectives_targets import weekly_auto_targets
-        _weekly_pres_targets = weekly_auto_targets(
-            "presencial", quota_hard_professionals, unique_days, unique_weeks,
-            week_map, working_map, absent_days_by_prof, capacity_pct_by,
-            machine_specs,
-        )
+        # Els flips poden pujar fins al MÀXIM de la franja de cadascú (la
+        # mateixa que fan servir els termes tous).
+        _weekly_pres_targets = {
+            k: hi for k, (_lo, hi) in weekly_auto_targets(
+                "presencial", quota_hard_professionals, unique_days, unique_weeks,
+                week_map, working_map, absent_days_by_prof, capacity_pct_by,
+                machine_specs, can_do=_can_do, bands=True,
+            ).items()
+        }
     elif _rules_mode == "mensual_presencial":
         # Sense això els flips NP→PRES quedarien prohibits del tot i el
         # target presencial mensual no tindria el seu mecanisme de
         # compensació (com sí que el té el mode setmanal «presencial»).
         from src.solver.objectives_targets import monthly_auto_targets
-        _monthly_t = monthly_auto_targets(
-            "presencial", quota_hard_professionals, unique_days,
-            working_map, absent_days_by_prof, capacity_pct_by, machine_specs,
-        )
+        _monthly_t = {
+            p: hi for p, (_lo, hi) in monthly_auto_targets(
+                "presencial", quota_hard_professionals, unique_days,
+                working_map, absent_days_by_prof, capacity_pct_by, machine_specs,
+                can_do=_can_do, bands=True,
+            ).items()
+        }
         _flip_periods = ["MES"]
         _flip_period_map = {d: "MES" for d in unique_days}
         _weekly_pres_targets = {(p, "MES"): t for p, t in _monthly_t.items()}
@@ -850,10 +899,14 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
             if sk not in fixed_slot_keys and str(sk[4]).upper() == "NORMAL"
             and str(sk[2]).strip().upper() not in _always_pres
         )
+        # Simètric: cap flip PRES→NP els dies només presencials del facultatiu.
+        _pres_only_days = data.get("pres_weekday_map") or {}
         for p in professionals:
             if p == "NONE" or presence_mode_by_prof.get(p) == "PRESENCIAL":
                 continue
             for sk in np_flippable_keys:
+                if str(sk[0]) in _pres_only_days.get(p, ()):
+                    continue
                 if (p, sk) in x:
                     day, franja, slot_id, presentiality, work_mode, position = sk
                     name = (
@@ -929,7 +982,7 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         planning_rules=planning_rules, machine_specs=machine_specs, pres_flip=pres_flip,
         presential_tolerance=presential_tolerance,
         peonada_vars=peonada_vars, eligibility_df=eligibility_df,
-        np_flip=np_flip,
+        np_flip=np_flip, can_do=_can_do,
     )
     # Excloem del balanç de presencialitats els facultatius que mai poden
     # fer presencials: presence_mode=NO_PRESENCIAL (p.ex. comodí TLD) i
@@ -940,6 +993,11 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         p for p in active_professionals
         if presence_mode_by_prof.get(p) != "NO_PRESENCIAL"
         and p not in fallback_professionals
+    ]
+    # El comodí és l'últim recurs: no entra a cap equitat (si hi entrés, el
+    # solver li donaria revisions o màquines per igualar comptadors).
+    active_regulars = [
+        p for p in active_professionals if p not in fallback_professionals
     ]
     prior_pres = data.get("prior_presential_counts") or {}
     (pres_dev_l1, presential_counts, max_presential, min_presential,
@@ -952,6 +1010,15 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         slot_links=slot_links, prior_presential_counts=prior_pres,
         review_slots=review_slots,
         prior_presential_targets=data.get("prior_presential_targets"),
+        limit_by_prof={
+            p: sum(
+                _day_unit_limit("presencial", machine_specs[d], p, _can_do)
+                for d in unique_days
+                if working_map.get(d, 1) == 1 and d in machine_specs
+                and d not in absent_days_by_prof[p]
+            )
+            for p in active_for_presential
+        },
     )
     # Balanç MÀQUINES ORDINÀRIES per facultatiu (= PRES + NO_PRES NORMAL,
     # SENSE peonades, SENSE revisions, SENSE guàrdies). El comodí (TLD)
@@ -977,7 +1044,7 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
     )
     (spread_tc, spread_rm, tc_counts, rm_counts, family_imbalance,
      max_tc, min_tc, max_rm, min_rm) = _add_tc_rm_balance(
-        model, x, active_professionals, real_professionals, slot_keys, average_capacity_pct,
+        model, x, active_regulars, real_professionals, slot_keys, average_capacity_pct,
         review_slots=review_slots,
     )
     # NOTA: el cap dur mensual |TC−RM| ≤ max(3, ceil(…)) s'ha eliminat.
@@ -1004,7 +1071,7 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         s for s in review_slots if _norm_slot_for_cfg(s) not in _fixed_slot_ids
     }
     spread_review_rm, review_rm_counts, max_review_rm, min_review_rm = _add_review_balance(
-        model, x, active_professionals, professionals, slot_rows, slot_keys,
+        model, x, active_regulars, professionals, slot_rows, slot_keys,
         review_slots=review_balance_slots,
     )
     # NOTA: la restricció DURA d'equitat de revisions (round-robin

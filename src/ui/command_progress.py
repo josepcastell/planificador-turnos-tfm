@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from pathlib import Path
 
 import streamlit as st
@@ -63,15 +64,28 @@ def run_steps_with_progress(steps, action_name: str, total_steps: int = 4, conta
             # workspace de l'app, mai el cwd accidental del procés pare.
             cwd=str(Path.cwd()),
         )
+        # L'stderr es llegeix en un fil mentre es fa streaming de l'stdout:
+        # llegir-lo només al final penjava el pas si hi escrivia més del que
+        # cap a la canonada (uns 4 KB a Windows) — el fill quedava bloquejat
+        # escrivint i l'app esperant stdout per sempre.
+        err_chunks: list[str] = []
+        err_reader = None
+        if proc.stderr is not None:
+            err_reader = threading.Thread(
+                target=lambda pipe=proc.stderr: err_chunks.append(pipe.read()),
+                daemon=True,
+            )
+            err_reader.start()
         if proc.stdout is not None:
             for line in proc.stdout:
                 out_lines.append(line)
                 progress_step = progress_from_line(line, progress_step, total_steps)
                 progress_value = min(0.95, max(0.05, progress_step / max(1, total_steps)))
                 progress_bar.progress(progress_value, text=f"{action_name}: en procés...")
-        if proc.stderr is not None:
-            err_lines.append(proc.stderr.read())
         code = proc.wait()
+        if err_reader is not None:
+            err_reader.join()
+        err_lines.extend(err_chunks)
         if code != 0:
             final_code = code
             break

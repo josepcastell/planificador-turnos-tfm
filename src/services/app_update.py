@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
 import shutil
 import tempfile
 import urllib.request
@@ -44,12 +46,21 @@ def latest_version(timeout: int = 10) -> str:
     return tag[1:] if tag[:1].lower() == "v" else tag
 
 
+_VERSION_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", re.IGNORECASE)
+
+
 def _vtuple(v: str) -> tuple:
-    out = []
-    for part in str(v).split("."):
-        digits = "".join(ch for ch in part if ch.isdigit())
-        out.append(int(digits) if digits else 0)
-    return tuple(out)
+    """major.minor.patch i, al final, si és definitiva: «1.11.0» és més nova
+    que «1.11.0-rc2» (abans es concatenaven els dígits: «0-rc2» → 2)."""
+    m = _VERSION_RE.match(str(v))
+    if not m:
+        return (0, 0, 0, 0, 0)
+    major, minor, patch = (int(g or 0) for g in m.groups()[:3])
+    suffix = m.group(4).strip()
+    if not suffix:
+        return (major, minor, patch, 1, 0)
+    digits = "".join(ch for ch in suffix if ch.isdigit())
+    return (major, minor, patch, 0, int(digits) if digits else 0)
 
 
 def is_newer(latest: str, current: str) -> bool:
@@ -96,24 +107,70 @@ def apply_update(app_root, zip_bytes: bytes) -> None:
         if not new_src.is_dir():
             raise ValueError("El paquet d'actualització no conté la carpeta src/.")
 
-        # --- swap de src/ amb backup ---
-        dst_src = app_root / "src"
-        backup = app_root / "src__bak_update"
-        if backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-        try:
-            if dst_src.exists():
-                dst_src.rename(backup)
-            shutil.copytree(new_src, dst_src)
-        except Exception:
-            # restaurar el src/ original
-            if not dst_src.exists() and backup.exists():
-                backup.rename(dst_src)
-            raise
-        shutil.rmtree(backup, ignore_errors=True)
+        _swap_in(app_root, root)
 
-        # --- app.py i VERSION ---
-        if (root / "app.py").exists():
-            shutil.copy2(root / "app.py", app_root / "app.py")
-        if (root / "VERSION").exists():
-            shutil.copy2(root / "VERSION", app_root / "VERSION")
+
+def _swap_in(app_root: Path, root: Path) -> None:
+    """Posa el codi nou al seu lloc sense deixar mai l'app a mitges: primer
+    es copia tot al costat (src__new_update, *.new_update) i, només quan la
+    còpia és sencera, es canvia amb renames. Si res falla, es torna a
+    l'estat anterior. Abans el src/ nou es copiava sobre el lloc: si la
+    còpia fallava a mitges, l'app quedava amb un src/ incomplet i la còpia
+    bona a src__bak_update, que el següent intent esborrava."""
+    dst_src = app_root / "src"
+    staged_src = app_root / "src__new_update"
+    backup = app_root / "src__bak_update"
+    files = [n for n in ("app.py", "VERSION") if (root / n).exists()]
+
+    # Restes d'un intent anterior interromput: si src/ no hi és, el backup
+    # és l'única còpia bona i es restaura; si hi és, el backup sobra.
+    if backup.exists():
+        if dst_src.exists():
+            shutil.rmtree(backup)
+        else:
+            backup.rename(dst_src)
+    for leftover in [staged_src, *(app_root / f"{n}.new_update" for n in files)]:
+        if leftover.is_dir():
+            shutil.rmtree(leftover)
+        elif leftover.exists():
+            leftover.unlink()
+
+    # 1) Còpia al costat (l'app encara no s'ha tocat).
+    try:
+        shutil.copytree(root / "src", staged_src)
+        for n in files:
+            shutil.copy2(root / n, app_root / f"{n}.new_update")
+    except Exception:
+        shutil.rmtree(staged_src, ignore_errors=True)
+        for n in files:
+            (app_root / f"{n}.new_update").unlink(missing_ok=True)
+        raise
+
+    # 2) Canvi amb renames, guardant el que hi havia per poder desfer-ho.
+    replaced: list[str] = []
+    try:
+        if dst_src.exists():
+            dst_src.rename(backup)
+        staged_src.rename(dst_src)
+        for n in files:
+            if (app_root / n).exists():
+                shutil.copy2(app_root / n, app_root / f"{n}.bak_update")
+            os.replace(app_root / f"{n}.new_update", app_root / n)
+            replaced.append(n)
+    except Exception:
+        for n in replaced:
+            bak = app_root / f"{n}.bak_update"
+            if bak.exists():
+                os.replace(bak, app_root / n)
+        if backup.exists():
+            if dst_src.exists():
+                shutil.rmtree(dst_src, ignore_errors=True)
+            backup.rename(dst_src)
+        shutil.rmtree(staged_src, ignore_errors=True)
+        for n in files:
+            (app_root / f"{n}.new_update").unlink(missing_ok=True)
+        raise
+    finally:
+        for n in files:
+            (app_root / f"{n}.bak_update").unlink(missing_ok=True)
+    shutil.rmtree(backup, ignore_errors=True)

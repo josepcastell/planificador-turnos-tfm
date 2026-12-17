@@ -164,10 +164,25 @@ def _preassignment_blocked(row, unav_index) -> bool:
     return False
 
 
-def _validate_preassignments(preassignments_df, professionals, slot_keys,
-                             unavailability_df=None) -> None:
+def _is_fixed(row) -> bool:
+    try:
+        return int(float(getattr(row, "fixed", 0) or 0)) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _usable_preassignments(preassignments_df, professionals, slot_keys,
+                           unavailability_df=None):
+    """Preassignacions fixes que es poden aplicar, i un avís per a cada una
+    que no. Les sessions antigues en poden dur d'obsoletes (facultatiu
+    esborrat, activitat que ja no hi és, dia o franja indisponible): abans
+    aturaven tota la generació amb un ValueError; ara es descarten, com les
+    màquines fixes els dies bloquejats. Només una taula sense les columnes
+    bàsiques continua sent un error.
+
+    Retorna (preassignacions aplicables, [avisos])."""
     if preassignments_df.empty:
-        return
+        return preassignments_df, []
 
     required_columns = {"professional_id", "day", "slot_id", "fixed"}
     missing_columns = required_columns - set(preassignments_df.columns)
@@ -177,44 +192,33 @@ def _validate_preassignments(preassignments_df, professionals, slot_keys,
 
     professional_set = set(professionals)
     unav_index = _build_unavailability_index(unavailability_df)
-    errors = []
-
+    keep: list[bool] = []
+    warnings: list[str] = []
     for row in preassignments_df.itertuples(index=False):
-        if int(row.fixed) != 1:
+        if not _is_fixed(row):
+            keep.append(True)
             continue
-
         professional_id = str(row.professional_id)
-        slot_id = str(row.slot_id)
-
         if professional_id not in professional_set:
-            errors.append(
-                f"{row.day} {slot_id}: professional '{professional_id}' does not exist"
-            )
-
-        if not _matching_preassignment_keys(row, slot_keys):
-            errors.append(
-                f"{row.day} {slot_id}: slot does not exist in calendar_slots"
-            )
-
-        # Fixos vs indisponibilitat: una preassignació fixa sobre un dia/
-        # franja indisponible ja no infactibilitza (els fixos són toves),
-        # però és un error de dades — el solver la incompliria en silenci.
-        # Detecta-ho aquí amb un error explícit.
-        if _preassignment_blocked(row, unav_index):
-            errors.append(
-                f"{row.day} {slot_id}: '{professional_id}' té una "
-                f"indisponibilitat que xoca amb aquesta preassignació fixa"
-            )
-
-    if errors:
-        preview = "; ".join(errors[:10])
-        remaining = len(errors) - 10
-        if remaining > 0:
-            preview += f"; ... and {remaining} more"
-        raise ValueError(f"Invalid fixed preassignments: {preview}")
+            why = "el facultatiu ja no existeix"
+        elif not _matching_preassignment_keys(row, slot_keys):
+            why = "l'activitat no és al calendari aquell dia"
+        elif _preassignment_blocked(row, unav_index):
+            why = "el facultatiu no està disponible"
+        else:
+            keep.append(True)
+            continue
+        keep.append(False)
+        warnings.append(f"{row.day} {row.slot_id} ({professional_id}): {why}")
+    return preassignments_df.loc[keep], warnings
 
 
 def _add_missing_slots_from_preassignments(slots_df: pd.DataFrame, preassignments_df: pd.DataFrame) -> pd.DataFrame:
+    """Afegeix al calendari la fila d'una preassignació fixa que no hi és
+    (una altra franja o posició d'una activitat que aquell dia ja té). Mai
+    en un dia sense calendari (festiu) ni per a una activitat que aquell dia
+    no té: les preassignacions obsoletes de sessions antigues ressuscitaven
+    activitats esborrades o les posaven en festius."""
     if preassignments_df.empty:
         return slots_df
 
@@ -226,15 +230,18 @@ def _add_missing_slots_from_preassignments(slots_df: pd.DataFrame, preassignment
     # Local import to avoid circular dependency: normalize._make_slot_key needs nothing from here.
     from src.solver.normalize import _make_slot_key
     slot_keys = {_make_slot_key(row) for row in out.itertuples(index=False)}
+    day_activities = {(sk[0], sk[2]) for sk in slot_keys}
     new_rows = []
 
     for row in preassignments_df.itertuples(index=False):
-        if int(getattr(row, "fixed", 0)) != 1:
+        if not _is_fixed(row):
             continue
 
         day = str(getattr(row, "day", "")).strip()
         slot_id = normalize_slot(str(getattr(row, "slot_id", "")).strip())
         if not day or not slot_id:
+            continue
+        if (day, slot_id) not in day_activities:
             continue
 
         franja = str(getattr(row, "franja", "") or "").strip().upper() or "MATI"

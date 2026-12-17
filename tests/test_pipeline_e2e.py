@@ -70,10 +70,9 @@ def test_every_working_day_is_planned_and_covered(quarter):
     working = {d.strftime("%Y-%m-%d") for d in working} - {"2027-01-01", "2027-01-06"}
     assert set(sched["day"]) == working  # els festius, sense feina
     assert len(sched) == len(working) * 5
-    # Només queda sense cobrir la revisió fixa el dia que el titular és de
-    # postguàrdia (en vermell, perquè l'usuari ho vegi): la resta, coberta.
-    uncovered = sched[sched["professional"] == "SENSE_COBRIR"]
-    assert list(zip(uncovered["day"], uncovered["slot_id"])) == [("2027-03-03", "REV_A")]
+    # Tot cobert: fins i tot la revisió fixa el dia que el titular és de
+    # postguàrdia (la fa un altre elegible).
+    assert (sched["professional"] != "SENSE_COBRIR").all()
 
 
 def test_absence_post_guard_and_blocked_shift_are_respected(quarter):
@@ -92,7 +91,8 @@ def test_fixed_machine_every_day_and_fixed_review(quarter):
     b1 = sched[sched["slot_id"] == "TIPUS_B_1"]
     assert set(b1["professional"]) == {"FD"}
     rev = sched[sched["slot_id"] == "REV_A"].set_index("day")["professional"]
-    assert rev["2027-03-03"] == "SENSE_COBRIR"                   # postguàrdia del titular
+    # Postguàrdia del titular: la fa un altre facultatiu habitual.
+    assert rev["2027-03-03"] not in ("FA", "SENSE_COBRIR")
     assert (rev.drop("2027-03-03") == "FA").all()
 
 

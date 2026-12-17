@@ -123,15 +123,96 @@ def _spec_for_franja(spec, franja):
     )
 
 
+def make_can_do(eligibility_df=None, presence_mode_by_prof=None,
+                wheel_members=None, fixed_preassignments=None):
+    """(facultatiu, slot) → pot fer-lo? Les mateixes regles dures que el
+    model: exclusions `allowed=0` (`_add_eligibility_hard`),
+    `presence_mode` (`_add_presence_mode_constraints`) i integrants de les
+    rodes (`_add_wheel_membership_constraints`). A més, qui té una
+    preassignació fixa (màquina fixa) en una franja no pot fer-hi res més."""
+    denied: set = set()
+    if eligibility_df is not None and not getattr(eligibility_df, "empty", True):
+        for r in eligibility_df.itertuples(index=False):
+            try:
+                allowed = int(float(getattr(r, "allowed", 0)))
+            except (TypeError, ValueError):
+                allowed = 0
+            if allowed == 0:
+                denied.add((str(getattr(r, "professional_id")),
+                            str(getattr(r, "slot_id"))))
+    modes = {str(p): str(m).upper() for p, m in (presence_mode_by_prof or {}).items() if m}
+    wheels = {
+        (str(d), str(s).strip().upper()): {str(m).strip().upper() for m in ms}
+        for (d, s), ms in (wheel_members or {}).items()
+    }
+    busy: dict = {}
+    fp = fixed_preassignments
+    if fp is not None and not getattr(fp, "empty", True):
+        from src.domain.slot_norm import normalize_slot
+        for r in fp.itertuples(index=False):
+            try:
+                if int(float(getattr(r, "fixed", 0) or 0)) != 1:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            key = (str(getattr(r, "professional_id", "")).strip().upper(),
+                   str(getattr(r, "day", "")).strip(),
+                   str(getattr(r, "franja", "") or "").strip().upper())
+            busy.setdefault(key, set()).add(normalize_slot(str(getattr(r, "slot_id", ""))))
+
+    def can_do(p, sk):
+        if (str(p), str(sk[2])) in denied:
+            return False
+        mode = modes.get(str(p))
+        if mode and str(sk[3]).upper() != mode:
+            return False
+        pu = str(p).strip().upper()
+        members = wheels.get((str(sk[0]), str(sk[2]).strip().upper()))
+        if members is not None and pu not in members:
+            return False
+        taken = busy.get((pu, str(sk[0]), str(sk[1]).upper()))
+        return not taken or str(sk[2]) in taken
+    return can_do
+
+
+def _day_unit_limit(kind, spec, prof, can_do=None):
+    """Quantes unitats del dia pot fer `prof` sense doble feina: una per
+    franja (matí, tarda, nit), una sola presencial diürna i només
+    activitats que pot fer. Un bloc vinculat compta com una unitat."""
+    coupling_groups, machine_keys, presential_keys, _flip = spec
+
+    def is_pres(unit):
+        return any(str(sk[3]).upper() == "PRESENCIAL" for sk in unit)
+
+    if kind == "presencial":
+        units = [g for g in coupling_groups if is_pres(g)]
+        units += [[sk] for sk in presential_keys]
+    else:
+        units = list(coupling_groups) + [[sk] for sk in machine_keys]
+    np_fr, pres_fr = set(), set()
+    for u in units:
+        if u and (can_do is None or all(can_do(prof, sk) for sk in u)):
+            (pres_fr if is_pres(u) else np_fr).add(str(u[0][1]).upper())
+    night = int("NIT" in np_fr or "NIT" in pres_fr)
+    day_np = np_fr - {"NIT"}
+    day_pres_only = pres_fr - {"NIT"} - day_np
+    return night + len(day_np) + min(1, len(day_pres_only))
+
+
 def weekly_auto_targets(kind, quota_hard_professionals, unique_days, unique_weeks,
                         week_map, working_map, absent_days_by_prof,
-                        capacity_pct_by, machine_specs):
+                        capacity_pct_by, machine_specs, can_do=None,
+                        bands=False):
     """Targets setmanals AUTOMÀTICS per als modes «presencial» i «total»:
     per cada setmana, la càrrega REAL (nombre de màquines-grup d'aquella
     setmana — PRESENCIALS si kind='presencial', totes si kind='total')
     es reparteix entre els facultatius actius proporcionalment a la seva
-    capacitat aquella setmana. Retorna {(professional, setmana): target}."""
-    from src.solver.objectives_balance import _apportion_by_capacity
+    capacitat aquella setmana. Ningú rep més del que pot fer sense doble
+    feina (`_day_unit_limit`, amb `can_do` per a les exclusions): la seva
+    part passa als altres i, si no hi cap, queda per al comodí. Retorna
+    {(professional, setmana): target}; amb `bands=True`, la franja
+    (mínim, màxim) de `_share_bands` en lloc d'un enter."""
+    from src.solver.objectives_balance import _apportion_capped, _share_bands
 
     days_by_week: dict = {}
     for d in unique_days:
@@ -160,26 +241,32 @@ def weekly_auto_targets(kind, quota_hard_professionals, unique_days, unique_week
         if load <= 0:
             continue
         week_capacity: dict = {}
+        week_limit: dict = {}
         for p in quota_hard_professionals:
             active = [d for d in week_days if d not in absent_days_by_prof[p]]
             cap = sum(capacity_pct_by[(p, d)] for d in active)
             if cap > 0:
                 week_capacity[p] = cap
-        actius = sorted(week_capacity)
-        targets = _apportion_by_capacity(load, actius, week_capacity)
-        for p, t in targets.items():
+                week_limit[p] = sum(
+                    _day_unit_limit(kind, machine_specs[d], p, can_do)
+                    for d in active if d in (machine_specs or {})
+                )
+        share = _share_bands if bands else _apportion_capped
+        for p, t in share(load, week_capacity, week_limit).items():
             out[(p, yw)] = t
     return out
 
 
 def monthly_auto_targets(kind, quota_hard_professionals, unique_days,
                          working_map, absent_days_by_prof, capacity_pct_by,
-                         machine_specs):
+                         machine_specs, can_do=None, bands=False):
     """Target MENSUAL automàtic per facultatiu (modes «mensual_presencial»
     i «mensual_total»): la càrrega REAL de tot el mes (màquines-grup
     PRESENCIALS si kind='presencial', totes si kind='total') repartida
-    proporcionalment a la capacitat mensual. Retorna {professional: target}."""
-    from src.solver.objectives_balance import _apportion_by_capacity
+    proporcionalment a la capacitat mensual, sense passar del que cadascú
+    pot fer (com `weekly_auto_targets`). Retorna {professional: target}
+    (amb `bands=True`, la franja (mínim, màxim))."""
+    from src.solver.objectives_balance import _apportion_capped, _share_bands
 
     working_days = [d for d in unique_days if working_map.get(d, 1) == 1]
     load = 0
@@ -193,21 +280,23 @@ def monthly_auto_targets(kind, quota_hard_professionals, unique_days,
         else:
             load += len(coupling_groups) + len(machine_keys)
     caps: dict = {}
+    limits: dict = {}
     for p in quota_hard_professionals:
-        c = sum(
-            capacity_pct_by[(p, d)] for d in working_days
-            if d not in absent_days_by_prof[p]
-        )
+        active = [d for d in working_days if d not in absent_days_by_prof[p]]
+        c = sum(capacity_pct_by[(p, d)] for d in active)
         if c > 0:
             caps[p] = c
-    return _apportion_by_capacity(load, sorted(caps), caps)
+            limits[p] = sum(
+                _day_unit_limit(kind, machine_specs[d], p, can_do) for d in active
+            )
+    return (_share_bands if bands else _apportion_capped)(load, caps, limits)
 
 
 def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
                             working_map, absent_days_by_prof, keys_by_day,
                             capacity_pct_by, specs, mode, rules, pres_flip,
                             presential_tolerance, eligibility_df=None,
-                            np_flip=None):
+                            np_flip=None, can_do=None):
     """Objectiu tou MENSUAL: tot el període del solve (un mes) es tracta
     com un ÚNIC bloc — la càrrega real del mes es reparteix entre els
     facultatius proporcionalment a la seva capacitat mensual, sense cap
@@ -235,7 +324,7 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
     NP la desviació SECUNDÀRIA de la resta de màquines en mode
     «activitat» (tram 2) — zero als altres modes, com al «total»
     setmanal."""
-    from src.solver.objectives_balance import _apportion_by_capacity
+    from src.solver.objectives_balance import _share_bands
 
     def _zero(name):
         v = model.NewIntVar(0, 1, name)
@@ -338,7 +427,19 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
             month_capacity[p] = cap_primary
 
     actius = sorted(month_capacity)
-    targets = _apportion_by_capacity(load, actius, month_capacity)
+    # Franja (mínim, màxim) per facultatiu: vegeu `_share_bands` (una quota
+    # entera donava sempre el residu al mateix).
+    if mode == "activitat":
+        targets = _share_bands(load, month_capacity)
+    else:
+        # Ningú rep més del que pot fer sense doble feina (exclusions
+        # incloses): la seva part passa als altres o queda per al comodí.
+        kind = "presencial" if mode == "mensual_presencial" else "total"
+        targets = _share_bands(load, month_capacity, {
+            p: sum(_day_unit_limit(kind, specs[d], p, can_do)
+                   for d in active_days_by_prof[p])
+            for p in actius
+        })
 
     short_terms: list = []
     over_terms: list = []
@@ -359,22 +460,22 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
                 count_terms.extend(
                     pmt if mode == "mensual_presencial" else mt
                 )
-        target = targets.get(p, 0)
-        if not count_terms and target <= 0:
+        lo, hi = targets.get(p, (0, 0))
+        if not count_terms and hi <= 0:
             continue
         n = max(1, len(count_terms))
         cnt = model.NewIntVar(0, n, f"monthly_count_{mode}_{p}")
         model.Add(cnt == (sum(count_terms) if count_terms else 0))
-        short = model.NewIntVar(0, max(1, target), f"monthly_short_{p}")
-        model.Add(short >= target - cnt - presential_tolerance)
+        short = model.NewIntVar(0, max(1, lo), f"monthly_short_{p}")
+        model.Add(short >= lo - cnt - presential_tolerance)
         model.Add(short >= 0)
         short_terms.append(short)
         over = model.NewIntVar(0, n, f"monthly_over_{p}")
-        model.Add(over >= cnt - target - presential_tolerance)
+        model.Add(over >= cnt - hi - presential_tolerance)
         model.Add(over >= 0)
         over_terms.append(over)
 
-    ub = max(1, sum(targets.values()) + load)
+    ub = max(1, sum(lo for lo, _hi in targets.values()) + load)
     total_short = model.NewIntVar(0, ub, "total_weekly_presential_shortfall")
     model.Add(total_short == (sum(short_terms) if short_terms else 0))
     total_over = model.NewIntVar(0, ub, "total_weekly_presential_overage")
@@ -411,9 +512,7 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
         rest_load += len(fg) + len(fm)
 
     rest_actius = sorted(month_capacity_all)
-    rest_targets = _apportion_by_capacity(
-        rest_load, rest_actius, month_capacity_all,
-    )
+    rest_targets = _share_bands(rest_load, month_capacity_all)
     rest_short_terms: list = []
     rest_over_terms: list = []
     for p in rest_actius:
@@ -424,22 +523,22 @@ def _add_monthly_soft_terms(model, x, quota_hard_professionals, unique_days,
                 pres_flip=pres_flip, np_flip=np_flip,
             )
             count_terms.extend(mt)
-        target = rest_targets.get(p, 0)
-        if not count_terms and target <= 0:
+        lo, hi = rest_targets.get(p, (0, 0))
+        if not count_terms and hi <= 0:
             continue
         n = max(1, len(count_terms))
         cnt = model.NewIntVar(0, n, f"monthly_rest_count_{p}")
         model.Add(cnt == (sum(count_terms) if count_terms else 0))
-        short = model.NewIntVar(0, max(1, target), f"monthly_rest_short_{p}")
-        model.Add(short >= target - cnt - presential_tolerance)
+        short = model.NewIntVar(0, max(1, lo), f"monthly_rest_short_{p}")
+        model.Add(short >= lo - cnt - presential_tolerance)
         model.Add(short >= 0)
         rest_short_terms.append(short)
         over = model.NewIntVar(0, n, f"monthly_rest_over_{p}")
-        model.Add(over >= cnt - target - presential_tolerance)
+        model.Add(over >= cnt - hi - presential_tolerance)
         model.Add(over >= 0)
         rest_over_terms.append(over)
 
-    rest_ub = max(1, sum(rest_targets.values()) + rest_load)
+    rest_ub = max(1, sum(lo for lo, _hi in rest_targets.values()) + rest_load)
     total_np_short = model.NewIntVar(0, rest_ub, zeros[0])
     model.Add(
         total_np_short == (sum(rest_short_terms) if rest_short_terms else 0)
@@ -456,13 +555,14 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
                            capacity_pct_by, review_slots, planning_rules=None,
                            machine_specs=None, pres_flip=None, np_flip=None,
                            presential_tolerance: int = 0,
-                           peonada_vars=None, eligibility_df=None):
+                           peonada_vars=None, eligibility_df=None,
+                           can_do=None):
     """Objectiu tou per setmana × facultatiu: acostar PRES i NP_ord al
     target individual (planning_rules, escalat als dies efectius). Tant
-    el shortfall com l'overage es penalitzen, perquè el target és un
-    valor EXACTE: si el calendari requereix més PRES dels que els
-    targets sumen, el solver paga overage; si en requereix menys, paga
-    shortfall.
+    el shortfall com l'overage es penalitzen. A la taula manual el target
+    és un valor EXACTE; als modes automàtics, la franja (mínim, màxim) de
+    la part justa (`_share_bands`): qui fa la unitat de més d'una part
+    fraccionària no es penalitza (abans anava sempre al mateix).
 
     `peonada_vars` (opcional): dict {(p, sk): BoolVar}. NP_ord per
     setmana = sum(NP_total) − sum(peonadas en aquella setmana). Així
@@ -501,6 +601,8 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
 
     # Modes MENSUALS (presencial/total de tot el mes o activitat concreta):
     # deleguem al helper mensual — cap objectiu per setmana.
+    if can_do is None:
+        can_do = make_can_do(eligibility_df)
     if mode in ("mensual_presencial", "mensual_total", "activitat"):
         return _add_monthly_soft_terms(
             model, x, quota_hard_professionals, unique_days,
@@ -508,6 +610,7 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
             specs, mode, rules, pres_flip, presential_tolerance,
             np_flip=np_flip,
             eligibility_df=eligibility_df,
+            can_do=can_do,
         )
 
     # Modes automàtics: target per (professional, setmana) derivat de la
@@ -517,7 +620,7 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
         auto_targets = weekly_auto_targets(
             mode, quota_hard_professionals, unique_days, unique_weeks,
             week_map, working_map, absent_days_by_prof, capacity_pct_by,
-            specs,
+            specs, can_do=can_do, bands=True,
         )
 
     pres_shortfall_terms: list = []
@@ -575,49 +678,52 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
             ]
 
             key = min(eff_days, 5)
+            # Els modes automàtics donen una franja (mínim, màxim): vegeu
+            # `_share_bands`. La taula manual dona un valor exacte.
             if mode == "presencial":
                 # AUTO: només es fixa el PRES setmanal (repartiment de la
                 # càrrega presencial real); l'NP queda per a l'equitat.
-                target_pres = auto_targets.get((p, yw), 0)
-                target_total = 0
+                pres_lo, pres_hi = auto_targets.get((p, yw), (0, 0))
+                total_lo = total_hi = 0
                 target_np_ord = 0
             elif mode == "total":
                 # AUTO: es fixa el TOTAL setmanal; la barreja PRES/NP la
                 # determinen les franges (cap target presencial propi).
-                target_pres = 0
-                target_total = auto_targets.get((p, yw), 0)
+                pres_lo = pres_hi = 0
+                total_lo, total_hi = auto_targets.get((p, yw), (0, 0))
                 target_np_ord = 0
             else:  # personalitzat (taula manual)
-                target_total = rules.target_machines.get(key, 0)
-                target_pres = rules.target_presential.get(key, 0)
-                target_np_ord = max(0, target_total - target_pres)
+                total_lo = total_hi = rules.target_machines.get(key, 0)
+                pres_lo = pres_hi = rules.target_presential.get(key, 0)
+                target_np_ord = max(0, total_hi - pres_hi)
 
             # ── Mode «total»: un únic parell shortfall/overage sobre el
             # TOTAL de màquines de la setmana (va al tram 1 via les llistes
             # PRES; el tram 2 queda buit). ──
             if mode == "total":
                 tot_short = model.NewIntVar(0, n_m, f"weekly_tot_short_{p}_{yw}")
-                model.Add(tot_short >= target_total - total_m - presential_tolerance)
+                model.Add(tot_short >= total_lo - total_m - presential_tolerance)
                 model.Add(tot_short >= 0)
                 pres_shortfall_terms.append(tot_short)
                 tot_over = model.NewIntVar(0, n_m, f"weekly_tot_over_{p}_{yw}")
-                model.Add(tot_over >= total_m - target_total - presential_tolerance)
+                model.Add(tot_over >= total_m - total_hi - presential_tolerance)
                 model.Add(tot_over >= 0)
                 pres_overage_terms.append(tot_over)
                 continue
 
-            # ── PRES: shortfall + overage (target = MÍNIM i MÀXIM exacte) ──
+            # ── PRES: shortfall + overage sobre la franja [pres_lo, pres_hi] ──
             # La tolerància ε s'aplica simètricament: penalitzem només si
-            # |PRES_count − target_pres| > ε. (Mode «total»: mai s'hi arriba
-            # — el continue de dalt; mode «presencial»: target automàtic.)
-            if target_pres > 0 or presential_terms:
+            # PRES_count surt de [pres_lo − ε, pres_hi + ε]. (Mode «total»:
+            # mai s'hi arriba — el continue de dalt; mode «presencial»:
+            # franja automàtica.)
+            if pres_hi > 0 or presential_terms:
                 pres_short = model.NewIntVar(0, n_p, f"weekly_pres_short_{p}_{yw}")
-                model.Add(pres_short >= target_pres - total_pres - presential_tolerance)
+                model.Add(pres_short >= pres_lo - total_pres - presential_tolerance)
                 model.Add(pres_short >= 0)
                 pres_shortfall_terms.append(pres_short)
 
                 pres_over = model.NewIntVar(0, n_p, f"weekly_pres_over_{p}_{yw}")
-                model.Add(pres_over >= total_pres - target_pres - presential_tolerance)
+                model.Add(pres_over >= total_pres - pres_hi - presential_tolerance)
                 model.Add(pres_over >= 0)
                 pres_overage_terms.append(pres_over)
 
@@ -656,9 +762,13 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
                 model.Add(np_over >= 0)
                 np_overage_terms.append(np_over)
 
+    # Cota dels totals amb la càrrega real: cada desviació d'un facultatiu i
+    # setmana no passa del nombre d'activitats de la setmana, i n'hi ha una
+    # per facultatiu i setmana. La cota fixa d'abans (10 per facultatiu i
+    # setmana) es quedava curta amb molta feina i el model sortia INFEASIBLE.
     n_prof = max(1, len(quota_hard_professionals))
-    n_weeks = max(1, len(unique_weeks))
-    ub = max(1, n_prof * n_weeks * 10)
+    n_keys = sum(len(keys_by_day.get(d, [])) for d in unique_days)
+    ub = max(1, n_prof * n_keys)
     total_pres_short = model.NewIntVar(0, ub, "total_weekly_presential_shortfall")
     model.Add(total_pres_short == (sum(pres_shortfall_terms) if pres_shortfall_terms else 0))
     total_pres_over = model.NewIntVar(0, ub, "total_weekly_presential_overage")
