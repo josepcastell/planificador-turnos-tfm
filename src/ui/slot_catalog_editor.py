@@ -157,9 +157,20 @@ def render_slot_catalog_editor(
                 new_name = f"{_qa_family_clean}_{_qa_area_clean}"
             else:
                 new_name = _qa_name_clean
+            from src.services.table_io import csv_misread
+            _bad = next(
+                ((v, csv_misread(v)) for v in (new_name, _qa_area_clean)
+                 if v and csv_misread(v) is not None),
+                None,
+            )
             if not new_name:
                 st.error(
                     "Cal indicar un nom o triar Tipus + Lloc per generar-lo."
+                )
+            elif _bad is not None:
+                st.error(
+                    f"«{_bad[0]}» no es pot fer servir: els fitxers de dades "
+                    f"el llegirien com a «{_bad[1]}». Afegeix-hi alguna lletra."
                 )
             else:
                 # Sincronitzem el draft amb l'estat actual abans d'aplicar.

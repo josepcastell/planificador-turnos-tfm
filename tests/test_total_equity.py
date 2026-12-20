@@ -195,3 +195,29 @@ def test_fixed_review_does_not_take_the_rest_of_the_morning(tmp_path_factory):
     assert set(sched.loc[sched["slot_id"] == "REV_A", "professional"]) == {"FA"}
     work = _totals(sched[sched["slot_id"] != "REV_A"])
     assert abs(work.get("FA", 0) - work.get("FB", 0)) <= 4, work.to_dict()
+
+
+def test_custom_table_moves_the_part_a_professional_cannot_do(tmp_path_factory):
+    # Mode personalitzat: la taula diu 5 activitats per setmana, 2 de
+    # presencials. FA només fa presencial i FB només no presencial: abans
+    # FA en feia 2 per setmana i FB 3, i la resta anava a peonades.
+    four = template_rows([
+        ("MATI", "TIPUS_A_1", "PRESENCIAL"), ("MATI", "TIPUS_B_1", "NO_PRESENCIAL"),
+        ("TARDA", "TIPUS_C_1", "PRESENCIAL"), ("TARDA", "TIPUS_D_1", "NO_PRESENCIAL"),
+    ])
+    sched = _run(tmp_path_factory, "personalitzat", {
+        "professionals.csv": _profs([
+            "FA,FA,,,,0,PRESENCIAL\n", "FB,FB,,,,0,NO_PRESENCIAL\n",
+            "FC,FC,,,,0,\n", "FD,FD,,,,0,\n",
+        ]),
+        "slot_catalog.csv": "".join(
+            f"{s},1,0,,0,0,0,A,,,\n" for s in ("TIPUS_A_1", "TIPUS_B_1", "TIPUS_C_1", "TIPUS_D_1")
+        ),
+        "weekday/weekly_slot_templates.csv": four,
+        "planning_rules.csv": "".join(
+            f"{d},{d},{min(d, 2)},personalitzat,\n" for d in range(1, 6)
+        ),
+    })
+    tot = _totals(sched)
+    assert tot.max() - tot.min() <= 3, tot.to_dict()
+    assert not (sched["work_mode"] == "PEONADA").any()

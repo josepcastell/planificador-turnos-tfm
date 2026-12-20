@@ -245,6 +245,9 @@ def _day_unit_limit(kind, spec, prof, can_do=None):
     if kind == "presencial":
         units = [g for g in coupling_groups if is_pres(g)]
         units += [[sk] for sk in presential_keys]
+    elif kind == "no_presencial":
+        units = [g for g in coupling_groups if not is_pres(g)]
+        units += [[sk] for sk in machine_keys if str(sk[3]).upper() != "PRESENCIAL"]
     else:
         units = list(coupling_groups) + [[sk] for sk in machine_keys]
     unit_ok = getattr(can_do, "unit", None) or (
@@ -770,9 +773,22 @@ def _add_weekly_soft_terms(model, x, quota_hard_professionals, unique_days, uniq
                 total_lo, total_hi = auto_targets.get((p, yw), (0, 0))
                 target_np_ord = 0
             else:  # personalitzat (taula manual)
-                total_lo = total_hi = rules.target_machines.get(key, 0)
-                pres_lo = pres_hi = rules.target_presential.get(key, 0)
-                target_np_ord = max(0, total_hi - pres_hi)
+                # La taula diu quantes en fa cadascú i quantes presencials,
+                # però qui no pot fer presencial (o no presencial) aquella
+                # setmana fa la seva part de l'altra mena: abans en quedava
+                # curt i els altres ho feien com a peonades.
+                pres_cap = sum(
+                    _day_unit_limit("presencial", specs[d], p, can_do) for d in active_days
+                )
+                np_cap = sum(
+                    _day_unit_limit("no_presencial", specs[d], p, can_do) for d in active_days
+                )
+                table_total = rules.target_machines.get(key, 0)
+                pres_t = min(rules.target_presential.get(key, 0), pres_cap)
+                target_np_ord = min(max(0, table_total - pres_t), np_cap)
+                pres_t = min(max(pres_t, table_total - target_np_ord), pres_cap)
+                pres_lo = pres_hi = pres_t
+                total_lo = total_hi = pres_t + target_np_ord
 
             # ── Mode «total»: un únic parell shortfall/overage sobre el
             # TOTAL de màquines de la setmana (va al tram 1 via les llistes

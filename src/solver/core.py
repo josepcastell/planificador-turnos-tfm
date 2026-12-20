@@ -53,6 +53,7 @@ from src.solver.objectives import (
     _add_peonada_monthly_cap,
     _add_pres_weekday_soft,
     _add_presentiality_balance,
+    _add_night_balance,
     _add_review_balance,
     _add_stability_terms,
     _add_tc_rm_balance,
@@ -1129,6 +1130,13 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         prior_counts=data.get("prior_review_counts"),
         prior_targets=data.get("prior_review_targets"),
     )
+    night_spread, _night_counts, _night_targets = _add_night_balance(
+        model, x, active_regulars, slot_keys,
+        review_slots=review_slots,
+        capacity_pct=effective_capacity_pct, can_do=_can_do,
+        prior_counts=data.get("prior_night_counts"),
+        prior_targets=data.get("prior_night_targets"),
+    )
     # NOTA: la restricció DURA d'equitat de revisions (round-robin
     # determinista) s'ha eliminat. Ara l'equitat de revisions és TOVA:
     # `spread_review_rm` entra a l'objectiu al tram 4 amb pes baix
@@ -1268,6 +1276,9 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
             # és). Les revisions no compten com a màquina, així que
             # repartir-les no perjudica la resta d'objectius.
             (spread_review_rm, W["review_spread"]),
+            # Equitat de nits (part segons la jornada, mes i acumulat): per
+            # sota de la de presencials i per sobre de les revisions.
+            (night_spread, W["night_spread"]),
         ]),
     ]
 
@@ -1447,6 +1458,7 @@ def build_and_solve_demo(data: dict, stability_assignments=None):
         # al final.
         row["presential_target"] = round(float(_pres_target_by_p.get(p, 0.0)), 4)
         row["ordinary_target"] = round(float(_tot_target.get(p, 0.0)), 4)
+        row["night_target"] = round(float(_night_targets.get(p, 0.0)), 4)
         row["review_targets"] = ";".join(
             f"{t}={round(s, 4)}" for (pp, t), s in sorted(_review_targets.items())
             if pp == p

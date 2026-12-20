@@ -106,3 +106,35 @@ def test_an_interrupted_update_with_only_the_backup_left_is_recovered(tmp_path):
 ])
 def test_version_order(latest, current, newer):
     assert au.is_newer(latest, current) is newer
+
+
+def _zip_with_requirements(requirements: str) -> bytes:
+    buf = io.BytesIO(_zip())
+    with zipfile.ZipFile(buf, "a") as zf:
+        zf.writestr("requirements.txt", requirements)
+    return buf.getvalue()
+
+
+def test_requirements_travel_with_the_update(tmp_path):
+    # Abans només es copiaven app.py, src/ i VERSION: requirements.txt de
+    # la instal·lació quedava el de la primera versió.
+    _install(tmp_path)
+    (tmp_path / "requirements.txt").write_text("vell\n", encoding="utf-8")
+    pins = "# capçalera\npytest==" + pytest.__version__ + "\n"
+    au.apply_update(tmp_path, _zip_with_requirements(pins))
+    assert au.current_version(tmp_path) == "2.0.0"
+    assert (tmp_path / "requirements.txt").read_text(encoding="utf-8") == pins
+
+
+def test_an_update_that_needs_other_packages_is_not_applied(tmp_path):
+    # El codi nou petaria en obrir-lo amb els paquets d'ara: no es toca res
+    # i el missatge diu quins paquets i què cal fer.
+    _install(tmp_path)
+    before = _state(tmp_path)
+    with pytest.raises(au.MissingPackagesError) as err:
+        au.apply_update(tmp_path, _zip_with_requirements(
+            "pytest==0.0.1\npaquet-que-no-existeix==1.0\n"))
+    assert "pytest 0.0.1 (tens la" in str(err.value)
+    assert "paquet-que-no-existeix 1.0 (no el tens)" in str(err.value)
+    assert "Planner_portable.zip" in str(err.value)
+    assert _state(tmp_path) == before

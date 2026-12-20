@@ -55,3 +55,16 @@ def test_add_a_comodi_and_unmark_it(tmp_path):
     at.button[0].click().run()
     assert not at.exception
     assert _fallback(prof)["TLD"] == 0
+
+
+def test_an_identifier_the_data_files_would_misread_is_refused(tmp_path):
+    prof, elig = tmp_path / "professionals.csv", tmp_path / "eligibility.csv"
+    save_professional_scope(pd.DataFrame([
+        {"professional_id": "FA", "name": "A", "fallback": 0, "presence_mode": ""},
+    ]), prof, elig)
+    at = AppTest.from_function(_editor, args=(str(prof), str(elig)), default_timeout=30).run()
+    at.text_input(key="qa_pro_pid_-1").set_value("007")
+    at.button[0].click().run()
+    assert not at.exception
+    assert "«7»" in at.error[0].value
+    assert set(read_table(prof, PROFESSIONALS_COLUMNS)["professional_id"]) == {"FA", "NONE"}

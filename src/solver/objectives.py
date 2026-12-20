@@ -15,6 +15,7 @@ from src.solver.objectives_balance import (
     _add_count_balance,
     _add_ordinary_machine_balance,
     _add_presentiality_balance,
+    _add_night_balance,
     _add_review_balance,
     _add_tc_rm_balance,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "_add_count_balance",
     "_add_ordinary_machine_balance",
     "_add_presentiality_balance",
+    "_add_night_balance",
     "_add_review_balance",
     "_add_tc_rm_balance",
     "_add_comite_preferred_machine_terms",

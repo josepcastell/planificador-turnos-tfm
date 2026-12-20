@@ -1,4 +1,5 @@
-"""Auto-actualització del codi de l'app (només `app.py` + `src/` + `VERSION`).
+"""Auto-actualització del codi de l'app (`app.py`, `src/`, `VERSION` i
+`requirements.txt`).
 
 El botó de la barra lateral consulta l'última versió publicada al GitHub,
 i si n'hi ha una de nova, baixa `app_update.zip` de la release i el reemplaça
@@ -6,6 +7,11 @@ en local. NO toca les dades (`data/`, `dades/`) ni el Python del portable.
 
 Per aplicar el codi nou cal **tancar i tornar a obrir** l'app (Python carrega
 el codi a memòria a l'inici).
+
+Els paquets de Python no s'instal·len des d'aquí: amb l'app oberta, Windows
+té bloquejats els fitxers dels paquets carregats i a la xarxa de la feina
+pip pot no arribar a internet. Si la versió nova en necessita d'altres, NO
+s'aplica (el codi nou petaria en obrir-lo) i es diu què cal fer.
 """
 from __future__ import annotations
 
@@ -24,6 +30,29 @@ REPO = "planificador-turnos-tfm"
 _API_LATEST = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/latest"
 _ASSET_URL = f"https://github.com/{OWNER}/{REPO}/releases/latest/download/app_update.zip"
 _UA = {"User-Agent": "planner-updater"}
+_PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.\-]+)\s*==\s*([^\s;#]+)")
+
+
+class MissingPackagesError(RuntimeError):
+    """La versió nova necessita paquets que aquest Python no té."""
+
+
+def missing_packages(requirements_text: str) -> list[str]:
+    """Paquets fixats (`nom==versió`) que no hi són o tenen una altra versió."""
+    from importlib import metadata
+    out = []
+    for line in requirements_text.splitlines():
+        m = _PIN_RE.match(line)
+        if not m:
+            continue
+        name, want = m.groups()
+        try:
+            have = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            have = None
+        if have != want:
+            out.append(f"{name} {want} ({'tens la ' + have if have else 'no el tens'})")
+    return out
 
 
 def current_version(app_root) -> str:
@@ -106,6 +135,16 @@ def apply_update(app_root, zip_bytes: bytes) -> None:
         new_src = root / "src"
         if not new_src.is_dir():
             raise ValueError("El paquet d'actualització no conté la carpeta src/.")
+        reqs = root / "requirements.txt"
+        missing = missing_packages(reqs.read_text(encoding="utf-8")) if reqs.exists() else []
+        if missing:
+            raise MissingPackagesError(
+                "La versió nova necessita paquets de Python que aquest programa "
+                f"no té: {', '.join(missing)}. No s'ha canviat res. Per tenir-la: "
+                "desa la sessió amb «Desar com a fitxer…», baixa i descomprimeix "
+                "Planner_portable.zip de la pàgina de GitHub i obre-hi la sessió "
+                "amb «Obrir una sessió desada en fitxer»."
+            )
 
         _swap_in(app_root, root)
 
@@ -120,7 +159,7 @@ def _swap_in(app_root: Path, root: Path) -> None:
     dst_src = app_root / "src"
     staged_src = app_root / "src__new_update"
     backup = app_root / "src__bak_update"
-    files = [n for n in ("app.py", "VERSION") if (root / n).exists()]
+    files = [n for n in ("app.py", "requirements.txt", "VERSION") if (root / n).exists()]
 
     # Restes d'un intent anterior interromput: si src/ no hi és, el backup
     # és l'única còpia bona i es restaura; si hi és, el backup sobra.

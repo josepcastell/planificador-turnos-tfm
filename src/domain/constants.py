@@ -215,6 +215,9 @@ SOLVER_WEIGHTS = {
     # que aquest terme actua sobretot com a desempat sense fer trade-off
     # amb la cobertura ni l'equitat de màquines.
     "review_spread": 20_000,
+    # Equitat de NITS (part segons la jornada, del mes i acumulada). Per
+    # sota de l'equitat de presencials i per sobre de les revisions.
+    "night_spread": 100_000,
     # 6 — comitè i màquina presencial a la mateixa localització.
     "comite_preferred_machine": 50_000,
     # 7 — guàrdia: prioritzar NO_PRESENCIAL (teletreball) el matí del dia

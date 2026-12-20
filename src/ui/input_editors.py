@@ -117,8 +117,17 @@ def render_professionals_editor(
             submitted = st.form_submit_button("Aplicar", width="stretch")
         if submitted:
             pid_clean = (qa_pid or "").strip().upper()
+            from src.services.table_io import csv_misread
+            _misread = csv_misread(pid_clean) if pid_clean else None
             if not pid_clean:
                 st.error("El camp Facultatiu no pot estar buit.")
+            elif _misread is not None:
+                st.error(
+                    f"L'identificador «{pid_clean}» no es pot fer servir: "
+                    f"els fitxers de dades el llegirien com a «{_misread}». "
+                    "Afegeix-hi alguna lletra (per exemple «F"
+                    f"{pid_clean}»)."
+                )
             else:
                 existing = st.session_state["base_professionals_draft"].copy()
                 pids_upper = (

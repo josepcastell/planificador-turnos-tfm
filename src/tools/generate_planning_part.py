@@ -285,6 +285,27 @@ def _accumulate_review_counts(schedule_frames, review_slots) -> dict:
     return out
 
 
+def _accumulate_nights(schedule_frames, review_slots) -> dict:
+    """Nits (franja NIT, sense revisions) per facultatiu als mesos ja generats."""
+    from src.domain.constants import UNCOVERED_PROFESSIONAL
+    review_upper = {str(s).strip().upper() for s in (review_slots or set())}
+    out: dict = {}
+    for df in schedule_frames:
+        if df is None or df.empty or "franja" not in df.columns:
+            continue
+        prof_col = "professional" if "professional" in df.columns else "professional_id"
+        for prof, sid, franja in zip(df[prof_col], df["slot_id"], df["franja"]):
+            prof = str(prof or "").strip().upper()
+            if (
+                str(franja or "").strip().upper() != "NIT"
+                or str(sid or "").strip().upper() in review_upper
+                or prof in {"", "NONE", "NAN", UNCOVERED_PROFESSIONAL}
+            ):
+                continue
+            out[prof] = out.get(prof, 0) + 1
+    return out
+
+
 def _accumulate_peonades(schedule_frames, review_slots) -> dict:
     """Peonades (work_mode PEONADA) per facultatiu als mesos ja generats."""
     from src.domain.constants import UNCOVERED_PROFESSIONAL
@@ -400,6 +421,10 @@ def generate_weekday(
             schedule_frames, review_slots)
         month_common["prior_review_targets"] = _accumulate_review_targets(
             metrics_frames)
+        month_common["prior_night_counts"] = _accumulate_nights(
+            schedule_frames, review_slots)
+        month_common["prior_night_targets"] = _accumulate_targets(
+            metrics_frames, "night_target")
         # Quotes justes dels mateixos mesos, cadascuna calculada amb la
         # capacitat del seu mes (absències incloses). Sense elles, el target
         # acumulat es repartia amb la capacitat del mes actual i qui havia

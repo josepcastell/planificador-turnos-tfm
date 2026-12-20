@@ -575,6 +575,82 @@ def _add_tc_rm_balance(model, x, active_professionals, real_professionals, slot_
     return spread_tc, spread_rm, tc_counts, rm_counts, family_imbalance, max_tc, min_tc, max_rm, min_rm
 
 
+def _fair_share_terms(model, counts, n_items, capacity_pct, limits, tag,
+                      prior_counts=None, prior_targets=None):
+    """Desviació de cada facultatiu fora de la franja de la seva part justa
+    d'un grup de `n_items` activitats: del mes i, si hi ha mesos previs a la
+    tanda, de l'acumulat. `counts` {p: IntVar}; `limits` {p: quantes en pot
+    fer}; `prior_*` {p: valor}. Retorna (termes, cota_superior, parts)."""
+    n = max(1, int(n_items))
+    exact = _exact_shares(
+        n_items, {p: capacity_pct.get(p, 100) for p in counts}, limits,
+    )
+    prior_c = prior_counts or {}
+    prior_t = prior_targets or {}
+    cum_ub = n + sum(int(prior_c.get(p, 0) or 0) for p in counts) + 2
+    terms, ub = [], 0
+    for p, c in counts.items():
+        lo, hi = _band(exact.get(p, 0.0))
+        d = model.NewIntVar(0, n, f"{tag}_dev_{p}")
+        model.Add(d >= c - hi)
+        model.Add(d >= lo - c)
+        terms.append(d)
+        ub += n
+        if prior_c or prior_t:
+            pr = int(prior_c.get(p, 0) or 0)
+            clo, chi = _band(float(prior_t.get(p, 0) or 0) + exact.get(p, 0.0))
+            cd = model.NewIntVar(0, cum_ub, f"{tag}_cum_dev_{p}")
+            model.Add(cd >= pr + c - chi)
+            model.Add(cd >= clo - pr - c)
+            terms.append(cd)
+            ub += cum_ub
+    return terms, ub, exact
+
+
+def _add_night_balance(model, x, active_professionals, slot_keys,
+                       review_slots=None, capacity_pct=None, can_do=None,
+                       prior_counts=None, prior_targets=None):
+    """Equitat de NITS (tova): cadascú fa la part de nits que li toca segons
+    la jornada i els dies que hi és i en pot fer (`can_do`), al mes i
+    acumulat. Abans no n'hi havia: l'equitat del total i de presencials no
+    mira la franja, i en un cas un facultatiu en feia 100 i els altres
+    entre 17 i 55. Retorna (desviació_total, comptes, parts_exactes)."""
+    review_set = _norm_set(review_slots)
+    night_keys = [
+        sk for sk in slot_keys
+        if str(sk[1]).strip().upper() == "NIT"
+        and str(sk[2]).strip().upper() not in review_set
+    ]
+    actius = list(active_professionals)
+    counts = {}
+    for p in actius:
+        c = model.NewIntVar(0, max(1, len(night_keys)), f"night_count_{p}")
+        model.Add(c == sum(x[p, sk] for sk in night_keys))
+        counts[p] = c
+    if not night_keys or not actius or capacity_pct is None:
+        spread = model.NewIntVar(0, 0, "night_spread")
+        return spread, counts, {}
+    allowed = getattr(can_do, "allowed", None) or can_do
+    # Una nit per dia i persona: el límit són els DIES amb alguna nit que
+    # pot fer, no el nombre d'activitats de nit.
+    limits = {
+        p: len({sk[0] for sk in night_keys if allowed is None or allowed(p, sk)})
+        for p in actius
+    }
+    def _by_upper(d):
+        return {str(k).strip().upper(): v for k, v in (d or {}).items()}
+    pc, pt = _by_upper(prior_counts), _by_upper(prior_targets)
+    prior_c = {p: pc.get(str(p).strip().upper(), 0) for p in actius}
+    prior_t = {p: pt.get(str(p).strip().upper(), 0) for p in actius} if pt else {}
+    terms, ub, exact = _fair_share_terms(
+        model, counts, len(night_keys), capacity_pct, limits, "night",
+        prior_counts=prior_c if prior_counts else None, prior_targets=prior_t,
+    )
+    spread = model.NewIntVar(0, max(1, ub), "night_spread")
+    model.Add(spread == sum(terms))
+    return spread, counts, exact
+
+
 def _add_review_balance(model, x, active_professionals, professionals, slot_rows, slot_keys,
                         review_slots=None, capacity_pct=None, can_do=None,
                         prior_counts=None, prior_targets=None):
@@ -656,31 +732,22 @@ def _add_review_balance(model, x, active_professionals, professionals, slot_rows
             p: sum(1 for sk in rkeys if allowed is None or allowed(p, sk))
             for p in actius
         }
-        exact = _exact_shares(
-            len(rkeys), {p: capacity_pct.get(p, 100) for p in actius}, limits,
+        has_prior = bool(prior_c or prior_t)
+        terms, ub, exact = _fair_share_terms(
+            model, rcounts, len(rkeys), capacity_pct, limits, f"review_{safe}",
+            prior_counts=(
+                {p: prior_c.get((str(p).strip().upper(), rtype), 0) for p in actius}
+                if has_prior else None
+            ),
+            prior_targets=(
+                {p: prior_t.get((str(p).strip().upper(), rtype), 0) for p in actius}
+                if has_prior else None
+            ),
         )
-        cum_ub = rmax + sum(
-            int(prior_c.get((str(p).strip().upper(), rtype), 0) or 0) for p in actius
-        ) + 2
         for p in actius:
             shares_out[(p, rtype)] = exact.get(p, 0.0)
-            lo, hi = _band(exact.get(p, 0.0))
-            d = model.NewIntVar(0, rmax, f"review_dev_{safe}_{p}")
-            model.Add(d >= rcounts[p] - hi)
-            model.Add(d >= lo - rcounts[p])
-            type_spreads.append(d)
-            spread_ub += rmax
-            if prior_c or prior_t:
-                pu = str(p).strip().upper()
-                pr = int(prior_c.get((pu, rtype), 0) or 0)
-                clo, chi = _band(
-                    float(prior_t.get((pu, rtype), 0) or 0) + exact.get(p, 0.0)
-                )
-                cd = model.NewIntVar(0, cum_ub, f"review_cum_dev_{safe}_{p}")
-                model.Add(cd >= pr + rcounts[p] - chi)
-                model.Add(cd >= clo - pr - rcounts[p])
-                type_spreads.append(cd)
-                spread_ub += cum_ub
+        type_spreads.extend(terms)
+        spread_ub += ub
 
     spread = model.NewIntVar(0, max(1, spread_ub), "spread_review_rm")
     model.Add(spread == (sum(type_spreads) if type_spreads else 0))

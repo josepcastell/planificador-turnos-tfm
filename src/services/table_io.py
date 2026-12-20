@@ -1,8 +1,31 @@
+import io
 import os
 import tempfile
 from pathlib import Path
 
 import pandas as pd
+
+
+# Columnes de text: identificadors i noms. pandas, per defecte, llegeix
+# «007» com a 7 i «NA» com a buit; aquestes es conserven tal com són escrites.
+TEXT_COLUMNS = frozenset({
+    "professional_id", "professional", "professionals", "slot_id", "linked_to",
+    "assignee", "area", "name", "nom", "notes", "metric_family", "comite_name",
+})
+
+
+def csv_misread(value) -> str | None:
+    """Com llegiria un CSV de dades aquest text, si no el llegeix igual.
+    None = es conserva tal qual. Serveix per no acceptar identificadors com
+    «007» (es llegiria 7) o «NA» (es llegiria buit): la resta del programa
+    llegeix els CSV amb pandas i no els tornaria a reconèixer."""
+    text = str(value)
+    buf = io.StringIO()
+    pd.DataFrame({"x": [text]}).to_csv(buf, index=False)
+    back = pd.read_csv(io.StringIO(buf.getvalue()))["x"].iloc[0]
+    if isinstance(back, str) and back == text:
+        return None
+    return "buit" if pd.isna(back) else str(back)
 
 
 class TableFormatError(RuntimeError):
@@ -12,7 +35,7 @@ class TableFormatError(RuntimeError):
     autosave REESCRIURIA el fitxer amb valors buits i es perdria tot."""
 
 
-def _read_csv_resilient(path: Path) -> pd.DataFrame:
+def _read_csv_resilient(path: Path, **kwargs) -> pd.DataFrame:
     """pd.read_csv tolerant amb els CSV re-desats per Excel:
     - encoding: utf-8/utf-8-sig primer; si falla (Excel «ANSI»), cp1252.
     - separador: coma; es reintenta amb ';' si la capçalera surt d'una
@@ -20,9 +43,9 @@ def _read_csv_resilient(path: Path) -> pd.DataFrame:
     last_err: Exception | None = None
     for enc in ("utf-8-sig", "cp1252"):
         try:
-            df = pd.read_csv(path, encoding=enc)
+            df = pd.read_csv(path, encoding=enc, **kwargs)
             if df.shape[1] == 1 and ";" in str(df.columns[0]):
-                df = pd.read_csv(path, encoding=enc, sep=";")
+                df = pd.read_csv(path, encoding=enc, sep=";", **kwargs)
             return df
         except UnicodeDecodeError as e:
             last_err = e
@@ -56,6 +79,14 @@ def read_table(path: Path, columns: list[str]) -> pd.DataFrame:
                 f"({', '.join(columns)}). Si l'has desat amb Excel, revisa "
                 "que el separador sigui la coma i el format «CSV UTF-8»."
             )
+        text_cols = [c for c in df.columns if c in TEXT_COLUMNS]
+        if text_cols and not df.empty:
+            # Segona lectura només de text: «007» continua essent «007» i
+            # es torna a desar igual. Les cel·les buides queden com abans.
+            raw = _read_csv_resilient(path, dtype=str, keep_default_na=False)
+            for col in text_cols:
+                if col in raw.columns and len(raw) == len(df):
+                    df[col] = raw[col].where(raw[col] != "", df[col])
     else:
         df = pd.DataFrame(columns=columns)
 

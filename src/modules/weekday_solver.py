@@ -475,6 +475,8 @@ def solve_weekday(common: dict, weekday: dict, guard_preassignments=None,
         "prior_peonada_counts": common.get("prior_peonada_counts") or {},
         "prior_review_counts": common.get("prior_review_counts") or {},
         "prior_review_targets": common.get("prior_review_targets"),
+        "prior_night_counts": common.get("prior_night_counts") or {},
+        "prior_night_targets": common.get("prior_night_targets"),
         # Subset 'manual' (només les introduïdes per l'usuari) per al filtre
         # del flip al solver. Les autogenerades (guards, fix-catàleg) sí que
         # poden flipar.

@@ -17,7 +17,7 @@ def render_update_panel(app_root) -> None:
         help="Comprova si hi ha una versió nova i l'aplica amb un clic. "
              "No esborra res ni perd les teves dades.",
     ):
-        for k in ("upd_error", "upd_done", "upd_uptodate"):
+        for k in ("upd_error", "upd_done", "upd_uptodate", "upd_packages"):
             st.session_state.pop(k, None)
         try:
             latest = au.latest_version()
@@ -28,6 +28,8 @@ def render_update_panel(app_root) -> None:
                 st.session_state["upd_done"] = latest
             else:
                 st.session_state["upd_uptodate"] = cur
+        except au.MissingPackagesError as exc:
+            st.session_state["upd_packages"] = str(exc)
         except Exception as exc:  # sense connexió / sense releases
             st.session_state["upd_error"] = str(exc)
 
@@ -38,6 +40,8 @@ def render_update_panel(app_root) -> None:
         )
     elif st.session_state.get("upd_uptodate"):
         st.sidebar.caption(f"Ja tens l'última versió ({st.session_state['upd_uptodate']}). ✅")
+    elif st.session_state.get("upd_packages"):
+        st.sidebar.warning(st.session_state["upd_packages"])
     elif st.session_state.get("upd_error"):
         st.sidebar.warning(
             "No s'ha pogut actualitzar (sense connexió o cap versió "
